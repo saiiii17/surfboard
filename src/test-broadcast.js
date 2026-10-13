@@ -371,6 +371,179 @@ const waitDone = async () => { for (let i = 0; i < 200 && live.broadcastStatus()
     assert.ok(Date.now() - t0 >= 20, "there is a pause between chats");
   });
 
+  // ---- stopping part way through ------------------------------------------
+  // A broadcast to two hundred chats takes eight minutes. Spotting a mistake at
+  // chat three used to mean watching the other 197 go out.
+  console.log("\nstopping a broadcast");
+
+  await test("nothing to stop says so, rather than pretending", () => {
+    const out = live.stopBroadcast();
+    assert.strictEqual(out.ok, false);
+    assert.match(out.reason, /Nothing is sending/);
+  });
+
+  await test("stopping leaves what was sent sent, and the rest not sent", async () => {
+    live.saveLists([{ id: "stop1", name: "Stop test", chats: [
+      { id: "1@c.us", name: "One" }, { id: "2@c.us", name: "Two" }, { id: "3@c.us", name: "Three" },
+    ] }]);
+    const running = live.broadcast("stop me", { dryRun: true, listId: "stop1" });
+    await running;
+    // Stop as soon as the first chat has been dealt with.
+    for (let i = 0; i < 200 && live.broadcastStatus().done < 1; i++) await new Promise((r) => setTimeout(r, 5));
+    const out = live.stopBroadcast();
+    assert.strictEqual(out.ok, true);
+    await waitDone();
+
+    const st = live.broadcastStatus();
+    assert.strictEqual(st.running, false);
+    const states = st.results.map((r) => r.state);
+    assert.ok(states.includes("stopped"), `expected something stopped, got ${states.join(",")}`);
+    assert.ok(st.sent >= 1, "whatever had already gone should still count as sent");
+    // Every chat is accounted for: none left dangling in "waiting".
+    assert.ok(!states.includes("waiting"), `a chat was left waiting: ${states.join(",")}`);
+    assert.strictEqual(st.done, st.total, "done should cover every chat, sent or not");
+  });
+
+  await test("a stopped chat is not counted as a failure", () => {
+    const st = live.broadcastStatus();
+    const stopped = st.results.filter((r) => r.state === "stopped").length;
+    assert.ok(stopped > 0);
+    // Nothing was attempted for those, so calling them failures would be wrong
+    // and would make a deliberate stop look like a broken send.
+    assert.strictEqual(st.failed, 0, "stopping is not failing");
+    assert.strictEqual(st.sent + st.failed + stopped, st.total);
+  });
+
+  await test("the stop flag is cleared, so the next broadcast runs", async () => {
+    const st = await live.broadcast("next one", { dryRun: true, listId: "stop1" });
+    assert.strictEqual(st.running, true);
+    await waitDone();
+    const done = live.broadcastStatus();
+    assert.strictEqual(done.sent, 3, "all three should go this time");
+    assert.ok(!done.results.some((r) => r.state === "stopped"));
+  });
+
+  // ---- sending the same thing twice ---------------------------------------
+  console.log("\nsending the same thing twice");
+
+  // recentlySent takes the record to compare against, so these check the
+  // decision itself rather than whatever the last test happened to leave behind.
+  const sentRecord = (over = {}) => ({
+    text: "next one", listId: "stop1", listName: "Stop test", sent: 3,
+    dryRun: false, finishedAt: new Date(Date.now() - 4 * 60e3).toISOString(), ...over,
+  });
+
+  await test("the same message to the same list is noticed", () => {
+    const again = live.recentlySent("next one", "stop1", sentRecord());
+    assert.ok(again, "it should recognise the message that just went");
+    assert.strictEqual(again.sent, 3);
+    assert.strictEqual(again.listName, "Stop test");
+    assert.strictEqual(again.minutesAgo, 4);
+  });
+
+  await test("whitespace either side does not hide a duplicate", () => {
+    assert.ok(live.recentlySent("  next one  ", "stop1", sentRecord()));
+  });
+
+  await test("a different message is not", () => {
+    assert.strictEqual(live.recentlySent("something else entirely", "stop1", sentRecord()), null);
+  });
+
+  await test("the same message to a different list is not", () => {
+    assert.strictEqual(live.recentlySent("next one", "other", sentRecord()), null);
+  });
+
+  await test("an empty message is never a duplicate", () => {
+    assert.strictEqual(live.recentlySent("", "stop1", sentRecord()), null);
+    assert.strictEqual(live.recentlySent("   ", "stop1", sentRecord()), null);
+  });
+
+  await test("a rehearsal is not a send, so it never raises the warning", () => {
+    assert.strictEqual(live.recentlySent("next one", "stop1", sentRecord({ dryRun: true })), null);
+  });
+
+  await test("it stops warning once the window has passed", () => {
+    const old = sentRecord({ finishedAt: new Date(Date.now() - 3 * 3600e3).toISOString() });
+    assert.strictEqual(live.recentlySent("next one", "stop1", old), null);
+  });
+
+  await test("a broadcast that never finished is not a duplicate", () => {
+    assert.strictEqual(live.recentlySent("next one", "stop1", sentRecord({ finishedAt: null })), null);
+    assert.strictEqual(live.recentlySent("next one", "stop1", {}), null);
+  });
+
+  await test("the live record is used when none is given", () => {
+    // Everything above ran dry, so asking about the live record must say no --
+    // which is exactly the rehearsal rule, applied to the real state.
+    assert.strictEqual(live.broadcastStatus().dryRun, true);
+    assert.strictEqual(live.recentlySent("next one", "stop1"), null);
+  });
+
+  // ---- what is encrypted on disk ------------------------------------------
+  // The broadcast lists are clients' names and phone numbers, and the
+  // last-broadcast record holds the text that went out. Those are the two most
+  // sensitive files this app writes, and both were in the clear until now.
+  console.log("\nencryption at rest");
+
+  const crypt = require("./crypt");
+
+  await test("the broadcast lists are encrypted, names and numbers unreadable", () => {
+    live.saveLists([{ id: "enc", name: "Encrypted list", chats: [
+      { id: "919000012345@c.us", name: "Meridian Shipping" },
+    ] }]);
+    const raw = fs.readFileSync(process.env.LISTS_FILE);
+    assert.ok(crypt.looksEncrypted(raw), "the lists file should be encrypted");
+    const flat = raw.toString("latin1");
+    assert.ok(!flat.includes("Meridian Shipping"), "a client's name is readable in the file");
+    assert.ok(!flat.includes("919000012345"), "a client's number is readable in the file");
+    // And it still reads back.
+    assert.strictEqual(live.getList("enc").chats[0].name, "Meridian Shipping");
+  });
+
+  await test("the last-broadcast record is only ever written encrypted", () => {
+    // It holds the text that went out and every recipient's name, so it is the
+    // one file here where a plaintext write would be worst. Asserted against
+    // the source, because these tests never have a WhatsApp to send through and
+    // so never produce a real record of their own.
+    const src = fs.readFileSync(path.join(__dirname, "live.js"), "utf8");
+    const writes = src.match(/[a-zA-Z.]+\(LAST_BROADCAST_FILE[^\n]*/g) || [];
+    const writers = writes.filter((w) => !/readJson/.test(w));
+    assert.ok(writers.length >= 1, "expected the record to be written somewhere");
+    for (const w of writers) {
+      assert.match(w, /^crypt\.writeJson\(/, `a plaintext write is left: ${w.slice(0, 80)}`);
+    }
+  });
+
+  await test("a record written before encryption existed is still read back", () => {
+    // Every existing deployment has a plaintext one of these, and Recall has to
+    // keep working across the upgrade.
+    const legacy = { id: 1, dryRun: false, text: "from before the upgrade", listName: "Main list",
+      total: 1, done: 1, sent: 1, failed: 0,
+      results: [{ id: "a@g.us", name: "A", state: "sent", messageId: "false_a" }] };
+    fs.writeFileSync(process.env.LAST_BROADCAST_FILE, JSON.stringify(legacy, null, 2));
+    const got = live.broadcastStatus();
+    assert.ok(got, "it should still load");
+  });
+
+  await test("the relay configuration is encrypted", () => {
+    live.saveRelay({ enabled: true, sourceId: "12345-67@g.us", sourceName: "Broadcast group", listId: "enc" });
+    const raw = fs.readFileSync(process.env.RELAY_FILE);
+    assert.ok(crypt.looksEncrypted(raw));
+    assert.ok(!raw.toString("latin1").includes("12345-67"));
+    assert.strictEqual(live.loadRelay().sourceName, "Broadcast group");
+  });
+
+  await test("a list written before encryption existed is still read", () => {
+    // Every existing deployment has one of these. It must keep working, and
+    // move under encryption on the next save rather than needing a migration.
+    fs.writeFileSync(process.env.LISTS_FILE,
+      JSON.stringify([{ id: "legacy", name: "Old list", chats: [{ id: "9@c.us", name: "Legacy Contact" }] }]));
+    assert.strictEqual(live.getList("legacy").chats[0].name, "Legacy Contact");
+    live.saveLists(live.loadLists());
+    assert.ok(crypt.looksEncrypted(fs.readFileSync(process.env.LISTS_FILE)), "saving should encrypt it");
+    assert.strictEqual(live.getList("legacy").chats[0].name, "Legacy Contact");
+  });
+
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
   console.log(`\n${n} tests\n`);
   process.exit(process.exitCode || 0);

@@ -1,0 +1,159 @@
+// ---- Inbox (proof of concept) ------------------------------------------------
+// Reading one chat and replying to it, so the owner does not leave the app to
+// answer a broker. Deliberately small: the last few messages of one chat, text
+// only. Everything it needs -- finding a chat WhatsApp may have moved to a
+// linked id, and sending to it -- is the machinery the broadcast already proved.
+
+// The same lookup sendViaPage uses, as a string so both can run it in the page
+// without the two drifting apart.
+const FIND_CHAT_JS = `
+  function __findChat(C, chatId) {
+    const ser = (v) => { try { return String((v && (v._serialized || v)) || ""); } catch { return ""; } };
+    let chat = null;
+    try { chat = C.Chat.get(chatId) || null; } catch { /* keep looking */ }
+    if (chat) return chat;
+    if (/@c\\.us$/.test(chatId)) {
+      let M = null;
+      try { M = window.require("WAWebLidMigrationUtils"); } catch { /* older build */ }
+      for (const c of C.Chat.getModelsArray()) {
+        if (!ser(c.id).endsWith("@lid")) continue;
+        let pn = "";
+        if (M && typeof M.toPn === "function") { try { pn = ser(M.toPn(c.id)); } catch { /* next */ } }
+        if (!pn) { try { pn = ser(c.contact && c.contact.phoneNumber); } catch { /* next */ } }
+        if (!pn) { try { pn = ser(c.historyChatId); } catch { /* next */ } }
+        if (pn === chatId) return c;
+      }
+    }
+    return null;
+  }
+`;
+
+// The in-page half of the inbox reader, as a string for the same reason as
+// LIST_CHATS_JS: a test runs it against a stand-in for WhatsApp's collections.
+// That is how the loader signature below got caught -- see __loadSome.
+const INBOX_JS = `
+  ${FIND_CHAT_JS}
+
+  // A chat nobody has opened holds only encrypted rows; loading is what makes
+  // WhatsApp decrypt them into chat.msgs. The signature that works on this
+  // build is loadEarlierMsgs({ chat }) -- an object, not a bare chat -- the
+  // same one the history export has used all along. The inbox originally called
+  // it with the chat itself, which throws, and the throw was swallowed, so a
+  // freshly loaded page showed an empty thread for every chat.
+  async function __loadSome(L, chat, limit) {
+    const loaded = () => (chat.msgs && chat.msgs.getModelsArray && chat.msgs.getModelsArray()) || [];
+    const shapes = [];
+    if (L) {
+      if (typeof L.loadRecentMsgs === "function") shapes.push(() => L.loadRecentMsgs({ chat: chat }));
+      if (typeof L.loadEarlierMsgs === "function") shapes.push(() => L.loadEarlierMsgs({ chat: chat }));
+    }
+    if (typeof chat.loadEarlierMsgs === "function") shapes.push(() => chat.loadEarlierMsgs());
+    const tried = [];
+    for (const shape of shapes) {
+      if (loaded().length >= limit) break;
+      const before = loaded().length;
+      try { await shape(); tried.push("ok+" + (loaded().length - before)); }
+      catch (e) { tried.push("err:" + String((e && e.message) || e).slice(0, 40)); }
+    }
+    // Still short of a screenful? Page back a few times rather than once.
+    for (let i = 0; i < 4 && loaded().length < limit; i++) {
+      const before = loaded().length;
+      try { await L.loadEarlierMsgs({ chat: chat }); } catch (e) { break; }
+      if (loaded().length === before) break;
+    }
+    return tried;
+  }
+
+  async function __inbox(req, chatId, limit) {
+    const C = req("WAWebCollections");
+    const ser = (v) => { try { return String((v && (v._serialized || v)) || ""); } catch (e) { return ""; } };
+    const chat = __findChat(C, chatId);
+    if (!chat) throw new Error("that chat is not on this device");
+
+    const loaded = () => (chat.msgs && chat.msgs.getModelsArray && chat.msgs.getModelsArray()) || [];
+    let L = null;
+    try { L = req("WAWebChatLoadMessages"); } catch (e) { /* whatever is in memory still shows */ }
+    const tried = loaded().length < limit ? await __loadSome(L, chat, limit) : [];
+
+    // Only what the screen needs. Anything this does not understand is
+    // labelled by its type rather than dropped, so a thread never silently
+    // omits something that was said.
+    const KNOWN = { chat: "", image: "image", video: "video", ptt: "voice note",
+      audio: "audio", document: "document", sticker: "sticker", location: "location",
+      vcard: "contact card", revoked: "deleted", gp2: "group update",
+      call_log: "call", ciphertext: "waiting to decrypt" };
+
+    // WhatsApp keeps housekeeping rows in the same collection as messages --
+    // key exchanges, protocol notices, security-code changes. Its own app
+    // hides them, and a thread full of them is unreadable.
+    const NOISE = { e2e_notification: 1, protocol: 1, notification_template: 1,
+      broadcast_notification: 1, gp2_notification: 1, groups_v4_invite: 1 };
+
+    const rows = loaded()
+      .filter((m) => !NOISE[String((m && m.type) || "")])
+      .sort((a, b) => Number(a.t || 0) - Number(b.t || 0))
+      .slice(-limit)
+      .map((m) => {
+        const type = String((m && m.type) || "chat");
+        let who = "";
+        try {
+          if (chat.isGroup) who = (m.senderObj && (m.senderObj.pushname || m.senderObj.name)) || ser(m.author).split("@")[0] || "";
+        } catch (e) { /* a name is a nicety */ }
+        let label = Object.prototype.hasOwnProperty.call(KNOWN, type) ? KNOWN[type] : type;
+        // A bare "call" tells you nothing. WhatsApp keeps the outcome and the
+        // length on the row, so say which it was.
+        if (type === "call_log") {
+          try {
+            const sub = String(m.subtype || "");
+            const secs = Number(m.duration || 0);
+            const video = /video/i.test(sub);
+            const missed = /miss/i.test(sub) || secs === 0;
+            // Plain concatenation on purpose: this whole block is sent to the
+            // page as a template literal, so a backtick here would end it.
+            const mins = secs ? (" \\u00b7 " + Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0")) : "";
+            label = (missed ? "missed " : "") + (video ? "video call" : "call") + (missed ? "" : mins);
+          } catch (e) { /* "call" is still true */ }
+        }
+        return {
+          id: ser(m.id),
+          fromMe: Boolean(m.id && m.id.fromMe),
+          who: who,
+          at: Number(m.t || 0),
+          type: type,
+          // A caption counts as the body for anything carrying one.
+          body: String((m.body || m.caption || "")).slice(0, 4000),
+          label: label,
+          ack: Number(m.ack || 0),
+        };
+      });
+
+    return {
+      id: ser(chat.id),
+      name: ser(chat.formattedTitle) || ser(chat.name) || ser(chat.id).split("@")[0],
+      isGroup: Boolean(chat.isGroup),
+      // Kept so a thread that comes back empty says why, instead of looking
+      // like a chat with nothing in it.
+      loader: tried.join(", "),
+      inMemory: loaded().length,
+      messages: rows,
+    };
+  }
+`;
+
+async function inboxMessages(chatId, limit = 40) {
+  if (state.status !== "ready" || !client) throw new Error("WhatsApp is not connected");
+  return client.pupPage.evaluate(new Function("chatId", "limit", `
+    ${INBOX_JS}
+    return __inbox((m) => window.require(m), chatId, limit);
+  `), String(chatId), Number(limit));
+}
+
+// Replying is the send path the broadcast uses, one chat at a time.
+async function sendToChat(chatId, text) {
+  const body = String(text || "").trim();
+  if (!body) throw new Error("Type something first");
+  if (state.status !== "ready" || !client) throw new Error("WhatsApp is not connected");
+  const out = await sendViaPage(chatId, { text: body });
+  return { ok: true, id: (out && out.id) || "" };
+}
+

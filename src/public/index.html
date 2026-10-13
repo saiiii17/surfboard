@@ -226,6 +226,45 @@
     border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.5;white-space:pre-wrap;
     overflow-wrap:anywhere;margin:0 0 14px}
   .sheet .peek .att{display:block;color:var(--dim);font-size:12.5px;margin-bottom:6px}
+
+  /* Security & privacy: status you can read at a glance, and controls that say
+     plainly what they will do. */
+  .sec-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;align-items:start}
+  .sec-list{list-style:none;margin:0;padding:0}
+  .sec-list li{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line2)}
+  .sec-list li:last-child{border-bottom:0}
+  .sec-list .ic{flex:0 0 18px;text-align:center;font-size:13px;line-height:1.5}
+  .sec-list .tx{flex:1;min-width:0;font-size:13.5px;line-height:1.55}
+  .sec-list .tx b{display:block;font-weight:600;font-size:13.5px}
+  .sec-list .tx span{color:var(--dim);font-size:12.5px}
+  /* The access table: what this account reaches and what it does not. */
+  .acc-tbl{width:100%;border-collapse:collapse;font-size:13px}
+  .acc-tbl th{text-align:left;font-weight:600;color:var(--dim);font-size:11.5px;text-transform:uppercase;
+    letter-spacing:.04em;padding:0 8px 7px 0;border-bottom:1px solid var(--line)}
+  .acc-tbl td{padding:8px 8px 8px 0;border-bottom:1px solid var(--line2);vertical-align:top;line-height:1.5}
+  .acc-tbl tr:last-child td{border-bottom:0}
+  .acc-tbl .y{color:var(--good);font-weight:600;white-space:nowrap}
+  .acc-tbl .n{color:var(--bad);font-weight:600;white-space:nowrap}
+  .acc-tbl .wh{color:var(--dim);font-size:12.5px}
+    border-radius:20px;padding:1px 7px;white-space:nowrap}
+  /* The password meter: five steps, coloured by how far along it is. */
+  .pwm{height:5px;border-radius:3px;background:var(--line);overflow:hidden;margin:8px 0 4px}
+  .pwm i{display:block;height:100%;width:0;transition:width .18s,background .18s}
+  .pwm.s0 i,.pwm.s1 i{width:20%;background:var(--bad)}
+  .pwm.s2 i{width:40%;background:var(--warn)}
+  .pwm.s3 i{width:60%;background:var(--warn)}
+  .pwm.s4 i{width:80%;background:var(--good)}
+  .pwm.s5 i{width:100%;background:var(--good)}
+    letter-spacing:.04em;padding:0 8px 6px 0;border-bottom:1px solid var(--line)}
+  .aud td{padding:6px 8px 6px 0;border-bottom:1px solid var(--line2);vertical-align:top}
+  .aud .ti{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .aud .de{color:var(--dim);font-family:var(--mono);font-size:11px;word-break:break-word}
+  .aud tr.warn td{background:rgba(184,134,11,.07)}
+  .aud tr.bad td{background:rgba(192,57,43,.07)}
+  .danger-zone{border:1px solid var(--bad);border-radius:10px;padding:13px 14px;margin-top:4px}
+  .danger-zone h4{margin:0 0 7px;font-size:13.5px;color:var(--bad)}
+
+
   /* Who is actually in the list, without hunting through a thousand rows. */
   .members{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px;padding:10px 12px;
     background:var(--sunk);border:1px solid var(--line2);border-radius:10px;max-height:132px;overflow:auto}
@@ -384,6 +423,7 @@
     <button role="tab" id="tab-mx" aria-selected="false" aria-label="Matches"><i aria-hidden="true">🔗</i><span class="lg">Matches</span><span class="sm">Matches</span></button>
     <button role="tab" id="tab-wa" aria-selected="false" aria-label="WhatsApp"><i aria-hidden="true">💬</i><span class="lg">WhatsApp</span><span class="sm">WhatsApp</span></button>
     <button role="tab" id="tab-bc" aria-selected="false" aria-label="Broadcast"><i aria-hidden="true">📣</i><span class="lg">Broadcast</span><span class="sm">Broadcast</span></button>
+    <button role="tab" id="tab-se" aria-selected="false" aria-label="Security and privacy"><i aria-hidden="true">🔒</i><span class="lg">Security</span><span class="sm">Security</span></button>
     <button role="tab" id="tab-ac" aria-selected="false" aria-label="Accounts" hidden><i aria-hidden="true">👤</i><span class="lg">Accounts</span><span class="sm">Accounts</span></button>
   </nav>
   <span class="grow"></span>
@@ -540,6 +580,11 @@
         <h3>Message</h3>
         <div style="padding:14px 16px">
           <textarea id="bcText" rows="8" placeholder="Type the message to send to every chat in the list…"></textarea>
+          <div class="sub" id="bcDraftNote" hidden
+               style="margin:2px 0 8px;display:flex;gap:9px;align-items:center;flex-wrap:wrap">
+            <span>Restored the message you were part way through.</span>
+            <button class="btn" id="bcDraftDrop" style="padding:3px 9px;font-size:12px">Discard it</button>
+          </div>
           <div class="bcbar" style="flex-wrap:wrap">
             <button class="btn" id="bcName" title="Each chat gets its own name here">＋ Their name</button>
             <span class="sub" id="bcNameHint" hidden></span>
@@ -556,6 +601,7 @@
           </div>
           <div class="bcbar" style="flex-wrap:wrap">
             <button class="btn primary" id="bcSend" disabled>Send to list</button>
+            <button class="btn danger" id="bcStop" hidden title="Stop before the rest are sent">⏹ Stop sending</button>
             <button class="btn" id="bcRecall" hidden title="Delete the last broadcast for everyone">↩︎ Recall last broadcast</button>
             <span class="sub" id="bcCount"></span>
           </div>
@@ -591,66 +637,143 @@
   </section>
 
   <section id="v-ac" hidden>
-    <div class="bar"><h2>Accounts</h2><span class="sub" id="acMeta">loading…</span></div>
-    <div class="cols2">
+    <div class="bar"><h2>Accounts</h2><span class="sub" id="acMeta">loading…</span>
+      <span class="sub" style="margin-left:auto;font-size:12px">your own sign-in and data are under Security</span></div>
+    <div class="card">
+      <h3>People</h3>
+      <div style="padding:14px 16px">
+        <p class="sub" style="margin:0 0 12px;line-height:1.55">
+          Anyone can request an account, but nobody gets in until you approve them here. An approved
+          customer sees the broadcast tools and their own WhatsApp — never the C5 or C3 reading.
+          Suspending someone ends their open sessions immediately; deleting removes their data with them.
+        </p>
+        <div id="acList"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Security and privacy. Available to every account, because all of it is
+       about the person asking: where they are signed in, what is held about
+       them, what they can reach and what they cannot, and the two controls
+       anyone is entitled to -- take a copy, and destroy it. -->
+  <section id="v-se" hidden>
+    <div class="bar"><h2>Security &amp; privacy</h2><span class="sub" id="seMeta">loading…</span></div>
+
+    <div class="sec-grid">
+      <!-- ---- what this account can and cannot reach ---- -->
       <div class="card">
-        <h3>People</h3>
+        <h3>What this account can see</h3>
         <div style="padding:14px 16px">
-          <p class="sub" style="margin:0 0 12px;line-height:1.55">
-            Anyone can request an account, but nobody gets in until you approve them here. An approved
-            customer sees the broadcast tools and their own WhatsApp — never the C5 or C3 reading.
-          </p>
-          <div id="acList"></div>
+          <p class="sub" id="seRoleLine" style="margin:0 0 12px;line-height:1.55"></p>
+          <table class="acc-tbl">
+            <thead><tr><th>Data</th><th>You</th><th>Why</th></tr></thead>
+            <tbody id="seAccess"></tbody>
+          </table>
         </div>
       </div>
+
+      <!-- ---- how it is protected ---- -->
       <div class="card">
-        <h3>Your account</h3>
+        <h3>How it is protected</h3>
+        <div style="padding:14px 16px">
+          <ul class="sec-list" id="seProtect"></ul>
+        </div>
+      </div>
+
+      <!-- ---- password and second factor ---- -->
+      <div class="card">
+        <h3>Your sign-in</h3>
         <div style="padding:14px 16px">
           <p class="sub" id="acWho" style="margin:0 0 14px"></p>
 
-          <h4 style="margin:0 0 8px;font-size:13.5px">Two-factor authentication</h4>
-          <p class="sub" style="margin:0 0 10px;line-height:1.55">
-            Your account reads the broker's chats and the vessel matching. A code from your phone, on top of
-            your password, means a stolen password alone is not enough. Customers are not asked for this.
-          </p>
+          <h4 style="margin:0 0 8px;font-size:13.5px">Change your password</h4>
+          <p class="sub" style="margin:0 0 9px;line-height:1.55" id="pwRule"></p>
           <div class="bcbar" style="flex-wrap:wrap">
-            <span class="sub" id="tfState">checking…</span>
-            <button class="btn primary" id="tfOn" hidden>Turn on 2FA</button>
-            <button class="btn" id="tfOff" hidden>Turn off</button>
-          </div>
-
-          <div id="tfSetup" hidden style="margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--sunk)">
-            <p class="sub" style="margin:0 0 10px;line-height:1.55">
-              Add this to Google Authenticator, 1Password or Authy, then type the code it shows.
-            </p>
-            <code id="tfSecret" style="display:block;font-family:var(--mono);font-size:15px;letter-spacing:.08em;
-              word-break:break-all;padding:9px 11px;background:var(--panel);border:1px solid var(--line);
-              border-radius:8px;margin:0 0 10px"></code>
-            <div class="bcbar" style="flex-wrap:wrap">
-              <input id="tfCode" placeholder="000000" inputmode="numeric" maxlength="6"
-                     style="width:110px;font-family:var(--mono);font-size:17px;letter-spacing:.2em;text-align:center">
-              <button class="btn primary" id="tfConfirm">Confirm</button>
-              <button class="btn" id="tfCancel">Cancel</button>
-            </div>
-            <p class="sub" id="tfMsg" style="margin:10px 0 0"></p>
-          </div>
-
-          <h4 style="margin:18px 0 8px;font-size:13.5px">Change your password</h4>
-          <div class="bcbar" style="flex-wrap:wrap">
-            <input id="pwCur" type="password" placeholder="Current" autocomplete="current-password" style="width:130px">
-            <input id="pwNew" type="password" placeholder="New (8+)" autocomplete="new-password" style="width:130px">
+            <input id="pwCur" type="password" placeholder="Current" autocomplete="current-password" style="width:140px">
+            <input id="pwNew" type="password" placeholder="New password" autocomplete="new-password" style="width:170px">
             <button class="btn" id="pwSave">Change</button>
           </div>
-          <p class="sub" id="pwMsg" style="margin:10px 0 0"></p>
+          <div class="pwm s0" id="pwMeter" hidden><i></i></div>
+          <p class="sub" id="pwMsg" style="margin:6px 0 0"></p>
 
-          <h4 style="margin:18px 0 8px;font-size:13.5px">Customer sessions running now</h4>
-          <p class="sub" style="margin:0 0 8px;line-height:1.55">
-            Each linked WhatsApp holds a browser open and costs about 1.2 GB. Idle ones close by themselves
-            after 30 minutes without unlinking anyone.
-          </p>
-          <div id="acWorkers" class="members"></div>
+          <div id="seTfBlock" hidden>
+            <h4 style="margin:18px 0 8px;font-size:13.5px">Two-factor authentication</h4>
+            <p class="sub" style="margin:0 0 10px;line-height:1.55">
+              Your account reads the broker's chats and the vessel matching. A code from your phone, on top of
+              your password, means a stolen password alone is not enough. Customers are not asked for this.
+            </p>
+            <div class="bcbar" style="flex-wrap:wrap">
+              <span class="sub" id="tfState">checking…</span>
+              <button class="btn primary" id="tfOn" hidden>Turn on 2FA</button>
+              <button class="btn" id="tfOff" hidden>Turn off</button>
+            </div>
+
+            <div id="tfSetup" hidden style="margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--sunk)">
+              <p class="sub" style="margin:0 0 10px;line-height:1.55">
+                Add this to Google Authenticator, 1Password or Authy, then type the code it shows.
+              </p>
+              <code id="tfSecret" style="display:block;font-family:var(--mono);font-size:15px;letter-spacing:.08em;
+                word-break:break-all;padding:9px 11px;background:var(--panel);border:1px solid var(--line);
+                border-radius:8px;margin:0 0 10px"></code>
+              <div class="bcbar" style="flex-wrap:wrap">
+                <input id="tfCode" placeholder="000000" inputmode="numeric" maxlength="6"
+                       style="width:110px;font-family:var(--mono);font-size:17px;letter-spacing:.2em;text-align:center">
+                <button class="btn primary" id="tfConfirm">Confirm</button>
+                <button class="btn" id="tfCancel">Cancel</button>
+              </div>
+              <p class="sub" id="tfMsg" style="margin:10px 0 0"></p>
+            </div>
+          </div>
         </div>
       </div>
+
+      <!-- ---- your data: take it, or destroy it ---- -->
+      <div class="card">
+        <h3>Your data</h3>
+        <div style="padding:14px 16px">
+          <h4 style="margin:0 0 7px;font-size:13.5px">How long things are kept</h4>
+          <ul class="sec-list" id="seRetention" style="margin-bottom:14px"></ul>
+
+          <h4 style="margin:0 0 7px;font-size:13.5px">Take a copy</h4>
+          <p class="sub" style="margin:0 0 9px;line-height:1.55">
+            Everything held for this account as one file: the account itself, your broadcast lists with the
+            names and numbers in them, where you are signed in, and what you have done.
+          </p>
+          <button class="btn" id="seExport">Download my data</button>
+
+          <div class="danger-zone" style="margin-top:16px">
+            <h4>Delete this account</h4>
+            <p class="sub" style="margin:0 0 10px;line-height:1.55">
+              The account, your broadcast lists, your attachments and your linked WhatsApp session — all of it,
+              permanently, with nothing kept. This cannot be undone.
+            </p>
+            <div class="bcbar" style="flex-wrap:wrap">
+              <input id="seDelPw" type="password" placeholder="Your password" autocomplete="current-password" style="width:150px">
+              <input id="seDelConfirm" placeholder="Type DELETE" autocomplete="off" style="width:130px">
+              <button class="btn danger" id="seDelete">Delete everything</button>
+            </div>
+            <p class="sub" id="seDelMsg" style="margin:9px 0 0"></p>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ---- what the customers' sessions are costing, for the admin ---- -->
+    <div id="seAdmin" hidden style="margin-top:14px">
+      <div class="sec-grid">
+        <div class="card">
+          <h3>Customer sessions running now</h3>
+          <div style="padding:14px 16px">
+            <p class="sub" style="margin:0 0 8px;line-height:1.55">
+              Each linked WhatsApp holds a browser open and costs about 1.2 GB. Idle ones close by themselves
+              after 30 minutes without unlinking anyone.
+            </p>
+            <div id="acWorkers" class="members"></div>
+          </div>
+        </div>
+      </div>
+
     </div>
   </section>
 
@@ -665,10 +788,21 @@
 <div id="pop" hidden><div class="ph"></div><pre></pre><div class="hint">double-click the row to pin it open</div></div>
 
 <script>
-// Signed out (the session expired, or the password was changed): go to the
-// sign-in page instead of showing empty panels. No-op when sign-in is off.
+// Signed out (the session expired, or it was ended from another device): go to
+// the sign-in page instead of showing empty panels. No-op when sign-in is off.
+//
+// Not every 401 means that, though. Confirming your identity before a dangerous
+// action -- changing your password, deleting your account -- answers 401 when
+// the password you typed is wrong, and being thrown out to the sign-in page for
+// a typo is both alarming and loses what you were doing. The server stamps
+// X-Session: alive on anything it answers for a live session, so the two cases
+// are told apart rather than guessed at.
 { const f = window.fetch.bind(window);
-  window.fetch = async (...a) => { const r = await f(...a); if (r.status === 401) location.href = "/login"; return r; }; }
+  window.fetch = async (...a) => {
+    const r = await f(...a);
+    if (r.status === 401 && r.headers.get("x-session") !== "alive") location.href = "/login";
+    return r;
+  }; }
 // What this account may see. The server has already refused everything else --
 // this only stops the page drawing a tab whose data would come back 403.
 let ME = { role: "admin", email: "", name: "", twoFactor: false };
@@ -699,10 +833,19 @@ function applyRole(){
     const who = document.querySelector("#whoami");
     if (who) { who.hidden = false; who.textContent = ME.name || ME.email; }
   }
+  // The deployment half of the Security screen is the admin's; the rest of it
+  // is about whoever is asking, so the tab itself is for everyone.
+  const seAdmin = document.querySelector("#seAdmin");
+  if (seAdmin) seAdmin.hidden = !CAN.accounts;
+  const tf = document.querySelector("#seTfBlock");
+  // Two-factor is only ever asked of the admin, so the controls for it are only
+  // shown to the account that would be asked.
+  if (tf) tf.hidden = !CAN.accounts;
+
   // Land on something they can actually use.
   if (!CAN.c5) {
     const wanted = prefs.get("tab");
-    const allowed = ["wa", "bc", ...(CAN.accounts ? ["ac"] : [])];
+    const allowed = ["wa", "bc", "se", ...(CAN.accounts ? ["ac"] : [])];
     show("#ctl-c5", false);
     show("#ctl-c3", false);
     show("#dates", false);
@@ -808,7 +951,7 @@ function show(v){
   const sc=document.querySelector("main"); if(sc) sc.scrollTop=0;
   scrollTo(0,0);
   prefs.set("tab",v);
-  for (const [k,tab,sec] of [["c5","#tab-c5","#v-c5"],["c3","#tab-c3","#v-c3"],["mx","#tab-mx","#v-mx"],["wa","#tab-wa","#v-wa"],["bc","#tab-bc","#v-bc"],["ac","#tab-ac","#v-ac"]]){
+  for (const [k,tab,sec] of [["c5","#tab-c5","#v-c5"],["c3","#tab-c3","#v-c3"],["mx","#tab-mx","#v-mx"],["wa","#tab-wa","#v-wa"],["bc","#tab-bc","#v-bc"],["se","#tab-se","#v-se"],["ac","#tab-ac","#v-ac"]]){
     $(tab).setAttribute("aria-selected", String(k===v));
     $(sec).hidden = k!==v;
   }
@@ -818,10 +961,12 @@ function show(v){
   if (v==="wa") fetch("/api/wa/status").then(r=>r.json()).then(waRender).catch(()=>{});
   if (v==="bc") loadBroadcast();
   if (v==="ac") loadAccounts();
+  if (v==="se") loadSecurity();
 }
 $("#tab-c5").onclick=()=>show("c5"); $("#tab-c3").onclick=()=>show("c3");
 $("#tab-mx").onclick=()=>show("mx"); $("#tab-wa").onclick=()=>show("wa");
 $("#tab-bc").onclick=()=>show("bc");
+$("#tab-se").onclick=()=>show("se");
 $("#tab-ac").onclick=()=>show("ac");
 
 // On phones the header keeps only the brand: the date pickers and the action
@@ -883,9 +1028,6 @@ async function loadAccounts(){
     const d=await (await fetch("/api/users")).json();
     renderAccounts(d.users||[]);
   }catch{ $("#acMeta").textContent="could not load accounts"; }
-  $("#acWho").textContent=`${ME.name?ME.name+" · ":""}${ME.email}`;
-  renderTwoFactor();
-  loadWorkers();
 }
 
 function renderAccounts(rows){
@@ -1028,19 +1170,197 @@ $("#tfOff").onclick=async()=>{
 
 $("#pwSave").onclick=async()=>{
   const current=$("#pwCur").value, next=$("#pwNew").value;
-  if(next.length<8){ $("#pwMsg").textContent="Use at least 8 characters."; return; }
+  const min=(SEC.protection&&SEC.protection.passwordMinimum)||12;
+  if(next.length<min){ $("#pwMsg").textContent=`Use at least ${min} characters.`; return; }
+  const btn=$("#pwSave"); btn.disabled=true;
   try{
     const r=await fetch("/api/me/password",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({current,next})});
     const d=await r.json();
-    if(!r.ok){ $("#pwMsg").textContent=d.error||"Could not change it"; return; }
+    if(!r.ok){ $("#pwMsg").textContent=d.error||"Could not change it"; btn.disabled=false; return; }
     $("#pwCur").value=""; $("#pwNew").value="";
-    $("#pwMsg").textContent="";
+    $("#pwMeter").hidden=true;
+    // Worth saying: changing a password is also how you throw somebody off a
+    // device you no longer have, and the screen should confirm it happened.
+    $("#pwMsg").textContent = d.otherSessionsEnded
+      ? `Changed, and ${d.otherSessionsEnded} other session${d.otherSessionsEnded===1?"":"s"} ended.`
+      : "Changed.";
     toast("Password changed");
+    loadSecurity();
   }catch{ $("#pwMsg").textContent="Could not change it"; }
+  btn.disabled=false;
 };
 
-let bcLists=[], bcListId="", bcMediaList=[], waReady=false;
+// A meter, not a gate: the server decides, and it says why when it refuses.
+// This is only here so somebody is not typing in the dark.
+$("#pwNew").oninput=()=>{
+  const v=$("#pwNew").value;
+  const m=$("#pwMeter");
+  if(!v){ m.hidden=true; $("#pwMsg").textContent=""; return; }
+  m.hidden=false;
+  let score=0;
+  if(v.length>=12) score++;
+  if(v.length>=16) score++;
+  if(v.length>=24) score++;
+  if(new Set(v).size>=10) score++;
+  if(/\s/.test(v)) score++;
+  m.className="pwm s"+Math.min(score,5);
+  const labels=["Too weak","Weak","Fair","Good","Strong","Very strong"];
+  const min=(SEC.protection&&SEC.protection.passwordMinimum)||12;
+  $("#pwMsg").textContent = v.length<min ? `${min-v.length} more character${min-v.length===1?"":"s"} needed` : labels[Math.min(score,5)];
+};
+
+// ---- Security & privacy -----------------------------------------------------
+// Three questions answered on one screen: what can this account reach, how is
+// it protected, and what can I do about it. Everything here is about whoever is
+// asking -- the deployment half at the bottom is the only admin-only part.
+let SEC = {};
+
+const when = (iso) => {
+  if(!iso) return "—";
+  const t=new Date(iso);
+  if(!isFinite(t)) return "—";
+  const mins=Math.round((Date.now()-t)/60000);
+  if(mins<1) return "just now";
+  if(mins<60) return `${mins} min ago`;
+  if(mins<60*24) return `${Math.round(mins/60)} h ago`;
+  return t.toLocaleString([], {day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+};
+
+// What this account reaches and what it does not, said as a table rather than
+// left to be inferred from which tabs happen to be visible.
+// What this account holds. Only its own data: the broker's own tools are not
+// listed here at all, because a customer has no business learning they exist
+// from a privacy table -- and the one claim worth making about somebody else's
+// data is that nobody reaches it.
+const ACCESS_ROWS = [
+  ["Your broadcast lists and attachments", "always", "You built them. They are stored for your account alone."],
+  ["Your own linked WhatsApp", "always", "Your number, your chats. Linked and unlinked by you."],
+  ["Your broadcast history and delivery marks", "always", "So you can see what went out, and recall it."],
+  ["Your sign-in and your password", "always", "Yours to change. The password itself is never stored, only a one-way hash."],
+  ["Anyone else's lists, chats or numbers", "never", "Each account's data sits in its own directory, handled by its own process. There is no route from one account to another."],
+];
+
+async function loadSecurity(){
+  $("#seMeta").textContent="loading…";
+  try{
+    SEC = await (await fetch("/api/me/security")).json();
+  }catch{ $("#seMeta").textContent="could not load"; return; }
+  if(SEC.error){ $("#seMeta").textContent=SEC.error; return; }
+
+  const a=SEC.account||{};
+  $("#seMeta").textContent = a.role==="admin" ? "Administrator" : "Broadcast account";
+  $("#acWho").textContent=`${a.name?a.name+" · ":""}${a.email||""}`;
+  $("#pwRule").textContent=`At least ${(SEC.protection&&SEC.protection.passwordMinimum)||12} characters. A short phrase you will remember beats a short word with a symbol in it.`;
+
+  renderAccess(a.role);
+  renderProtection(SEC.protection||{});
+
+  renderRetention(SEC.retention||{});
+
+  renderTwoFactor();
+  if(CAN.accounts) loadWorkers();
+}
+
+function renderAccess(role){
+  const isAdmin = role==="admin";
+  $("#seRoleLine").textContent = isAdmin
+    ? "You are the administrator. You reach everything below, and you are the only account that does."
+    : "You have a broadcast account. The table below is exactly what that means — the rows marked no are not hidden from you, they are unreachable.";
+  const host=$("#seAccess"); host.innerHTML="";
+  for(const [what, rule, why] of ACCESS_ROWS){
+    const yes = rule==="always" ? true : rule==="never" ? false : isAdmin;
+    const tr=el("tr");
+    tr.append(el("td",null,what));
+    const v=el("td", yes?"y":"n", yes?"Yes":"No");
+    tr.append(v);
+    tr.append(el("td","wh",why));
+    host.append(tr);
+  }
+}
+
+const secLine = (ic, title, note) => {
+  const li=el("li");
+  li.append(el("span","ic",ic));
+  const tx=el("span","tx");
+  tx.append(el("b",null,title));
+  if(note) tx.append(el("span",null,note));
+  li.append(tx);
+  return li;
+};
+
+function renderProtection(p){
+  const host=$("#seProtect"); host.innerHTML="";
+  host.append(secLine("🔒","Your lists and account are encrypted on disk",
+    "AES-256-GCM — names, numbers, credentials and what was last broadcast. A file copied off the server does not open, and one that has been edited refuses to open at all. Attachments you send are stored as files and deleted within 30 days."));
+  host.append(p.keySeparateFromData
+    ? secLine("✅","The encryption key is held outside the server",
+        "It is not on the disk it protects, so a copied volume or a leaked backup is unreadable on its own.")
+    : secLine("⚠️","The encryption key is stored on the server",
+        "That still protects a single file that goes astray, but not someone who has the whole volume. Setting DATA_KEY in the environment fixes it."));
+  host.append(secLine("🔑","Passwords are never stored",
+    `Only a slow scrypt hash. Minimum ${p.passwordMinimum||12} characters, and the passwords attackers try first are refused.`));
+  host.append(secLine("📵","Messages are never written to the audit log",
+    "It records that a broadcast went out and how many it reached. Phone numbers in it are one-way fingerprints."));
+  host.append(secLine("🧩","Sessions are held on the server and can be ended",
+    `Idle after ${p.sessionIdleHours||12} hours, gone after ${p.sessionMaxDays||30} days, and tied to the browser that signed in — a cookie copied elsewhere stops working.`));
+  host.append(secLine("🛡️","The browser is told to lock the page down",
+    "A strict content policy with a fresh nonce per page, so injected script cannot run and nothing can be sent to another site."));
+}
+
+
+function renderRetention(w){
+  const host=$("#seRetention"); host.innerHTML="";
+  const say=(d)=> d>0 ? (d>=365 ? `${Math.round(d/365*10)/10} year${d>=548?"s":""}` : `${d} days`) : "kept until you delete it";
+  const rows=[
+    ["📣","Attachments you have sent", w.uploads],
+    ["💬","Captured chat days", w.chats],
+    ["📄","Generated digests", w.digests],
+    ["🧾","The audit trail", w.audit],
+  ];
+  for(const [ic,label,days] of rows){
+    if(days===undefined) continue;
+    host.append(secLine(ic, label, `removed automatically after ${say(days)}`));
+  }
+  host.append(secLine("🗑️","Your broadcast lists and your account","kept until you delete them — nothing expires them for you"));
+}
+
+// ---- the deployment, for the admin -----------------------------------------
+// ---- taking your data, and destroying it -----------------------------------
+$("#seExport").onclick=async()=>{
+  const btn=$("#seExport"); btn.disabled=true;
+  try{
+    const r=await fetch("/api/me/export");
+    if(!r.ok){ toast("Could not build the export"); btn.disabled=false; return; }
+    const blob=await r.blob();
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download=`surfboard-export-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+    toast("Downloaded");
+  }catch{ toast("Could not build the export"); }
+  btn.disabled=false;
+};
+
+$("#seDelete").onclick=async()=>{
+  const confirm=$("#seDelConfirm").value.trim();
+  const password=$("#seDelPw").value;
+  if(confirm.toUpperCase()!=="DELETE"){ $("#seDelMsg").textContent='Type DELETE in the box to confirm.'; return; }
+  if(!password){ $("#seDelMsg").textContent="Your password is needed as well."; return; }
+  if(!await sheet({ title:"Delete this account and everything in it?", danger:true, confirm:"Delete permanently",
+    say:"Your broadcast lists, your attachments, your linked WhatsApp session and the account itself. There is no copy and no undo. Download your data first if you want it." })) return;
+  const btn=$("#seDelete"); btn.disabled=true;
+  try{
+    const r=await fetch("/api/me/delete",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({confirm,password})});
+    const d=await r.json();
+    if(!r.ok){ $("#seDelMsg").textContent=d.error||"Could not delete the account"; btn.disabled=false; return; }
+    location.replace("/login");
+  }catch{ $("#seDelMsg").textContent="Could not delete the account"; btn.disabled=false; }
+};
+
+let bcLists=[], bcListId="", bcMediaList=[], waReady=false, lastBcStatus=null;
 // Which list the ticks on screen belong to. Without this, a save that was
 // queued before switching lists wrote the new list's ticks over the old
 // list's chats -- and switching to an empty list emptied the one you left.
@@ -1155,6 +1475,7 @@ async function loadBroadcast(){
       : "WhatsApp not connected — showing your saved tags only. Connect to tag more chats and send.";
   }catch(e){ $("#bcMeta").textContent="Could not load chats: "+e.message; }
   renderBcList(); renderMembers(); bcRefresh(); renderListPickers(); pollBroadcast(); loadRelayCfg();
+  restoreBcDraft(); bcRefresh(); bcNameHint();
 }
 
 $("#bcListSel").onchange=()=>switchList($("#bcListSel").value);
@@ -1318,7 +1639,7 @@ function bcRefresh(){
 $("#bcText").addEventListener("keydown",(e)=>{
   if((e.metaKey||e.ctrlKey)&&e.key==="Enter"&&!$("#bcSend").disabled){ e.preventDefault(); $("#bcSend").click(); }
 });
-$("#bcText").oninput=()=>{ bcRefresh(); bcNameHint(); };
+$("#bcText").oninput=()=>{ bcRefresh(); bcNameHint(); saveBcDraft(); };
 function bcNameHint(){
   const h=$("#bcNameHint"), on=/\{\s*(name|first_?name|full_?name)\s*\}/i.test($("#bcText").value);
   h.hidden=!on;
@@ -1358,9 +1679,13 @@ $("#bcSend").onclick=async()=>{
   }
   let note=`Going to every chat in <b>${esc(l?l.name:"")}</b>, one at a time.`;
   let shown=false;
+  let again=null;
   try{
     const pv=await (await fetch("/api/broadcast/preview",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({text,listId:bcListId})})).json();
+    // A slow send looks like a failed one, and the obvious response is to press
+    // Send again. Said plainly here rather than discovered afterwards.
+    again=pv.alreadySent||null;
     if(pv.personalised && pv.samples && pv.samples.length){
       for(const sm of pv.samples){
         peek.append(el("span","who",sm.name));
@@ -1382,7 +1707,19 @@ $("#bcSend").onclick=async()=>{
   who.append(document.createTextNode(names.slice(0,12).map(c=>(c.isGroup?"👥 ":"")+c.name).join("\n")));
   if(names.length>12) who.append(el("span","att",`…and ${names.length-12} more`));
   box.append(who, peek);
-  if(!await sheet({ title:`Send this to ${n} chat${n===1?"":"s"}?`, confirm:"Send now", peek:box, say:note })) return;
+  if(again){
+    const warn=el("div","peek");
+    warn.style.marginTop="10px";
+    warn.style.borderColor="var(--warn)";
+    warn.append(el("span","who","⚠️ You already sent this"));
+    warn.append(document.createTextNode(
+      `This exact message went to ${again.listName||"this list"} ${again.minutesAgo} minute${again.minutesAgo===1?"":"s"} ago, ` +
+      `reaching ${again.sent} chat${again.sent===1?"":"s"}. Sending it again will send it twice.`));
+    box.append(warn);
+    note = "You have sent this before. " + note;
+  }
+  if(!await sheet({ title:`Send this to ${n} chat${n===1?"":"s"}?`,
+    confirm: again ? "Send it again anyway" : "Send now", danger: Boolean(again), peek:box, say:note })) return;
   $("#bcSend").disabled=true;
   const r=await fetch("/api/broadcast/send",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({text,listId:bcListId,mediaIds:bcMediaList.map(m=>m.mediaId)})});
@@ -1391,21 +1728,28 @@ $("#bcSend").onclick=async()=>{
   // Gone once it is out, so the next broadcast cannot repeat it by accident.
   bcMediaList=[]; renderChips();
   $("#bcText").value=""; bcNameHint();
+  clearBcDraft();
   bcRefresh();
   pollBroadcast();
 };
 function renderBcProgress(st){
   const host=$("#bcProgress"); host.innerHTML="";
   if(!st||!st.results||!st.results.length) return;
+  const notSent=(st.results||[]).filter(r=>r.state==="stopped").length;
   const head=el("li",null, st.running
-    ? `Sending… ${st.done} of ${st.total}`
-    : `${st.dryRun?"Dry run: ":""}${st.sent} sent${st.failed?`, ${st.failed} failed`:""} · ${new Date(st.finishedAt||st.startedAt).toLocaleTimeString()}`);
+    ? (st.stopping
+        ? `Stopping… finishing the chat in progress (${st.done} of ${st.total} done)`
+        : `Sending… ${st.done} of ${st.total}`)
+    : `${st.dryRun?"Dry run: ":""}${st.sent} sent${st.failed?`, ${st.failed} failed`:""}${notSent?`, ${notSent} stopped`:""} · ${new Date(st.finishedAt||st.startedAt).toLocaleTimeString()}`);
   host.appendChild(head);
   for(const r of st.results){
     const li=el("li");
     // WhatsApp's own states: one tick sent, two delivered, two blue read.
     let tick="·", cls="";
     if(r.state==="recalled"){ tick="↩︎"; cls="recalled"; }
+    // Stopped is not failed: nothing was attempted, so it does not read as an
+    // error. The row still shows, so it is clear where the send got to.
+    else if(r.state==="stopped"){ tick="⏹"; cls="muted"; }
     else if(r.state==="failed"){ tick="✗"; cls="failed"; }
     else if(r.state==="sending"){ tick="…"; }
     else if(r.state==="sent"){
@@ -1421,17 +1765,76 @@ function renderBcProgress(st){
     host.appendChild(li);
   }
 }
+// Stop a send that is part way through. The chat being sent to right now will
+// finish — a message abandoned mid-flight is worse than one more message — so
+// the wording says that rather than promising an instant halt.
+$("#bcStop").onclick=async()=>{
+  const st=lastBcStatus||{};
+  const left=(st.results||[]).filter(r=>r.state==="waiting").length;
+  if(!await sheet({ title:"Stop this broadcast?", danger:true, confirm:"Stop sending",
+    say:`${left} chat${left===1?"":"s"} ${left===1?"has":"have"} not been sent to yet and will not be. ` +
+        `The chat being sent to right now will finish. What has already gone out stays out — use ` +
+        `<b>Recall</b> if you need to take it back.` })) return;
+  $("#bcStop").disabled=true;
+  try{
+    const r=await fetch("/api/broadcast/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const d=await r.json();
+    if(!r.ok){ toast(d.error||"Could not stop it"); $("#bcStop").disabled=false; return; }
+    toast(`Stopping — ${d.remaining} chat${d.remaining===1?"":"s"} will not be sent`);
+    pollBroadcast();
+  }catch{ toast("Could not stop it"); $("#bcStop").disabled=false; }
+};
+
+// A long message is easy to lose to a refresh, a phone locking, or a tab the
+// browser decided to discard. Kept per browser only — never sent anywhere —
+// and dropped the moment it is sent, so it cannot resurrect an old broadcast.
+const BC_DRAFT="bcDraft";
+let bcDraftTimer=null;
+function saveBcDraft(){
+  clearTimeout(bcDraftTimer);
+  bcDraftTimer=setTimeout(()=>{
+    try{
+      const v=$("#bcText").value;
+      if(v.trim()) localStorage.setItem(BC_DRAFT, v); else localStorage.removeItem(BC_DRAFT);
+    }catch{ /* private window, or storage turned off */ }
+  }, 400);
+}
+function restoreBcDraft(){
+  try{
+    const v=localStorage.getItem(BC_DRAFT);
+    if(v && !$("#bcText").value){
+      $("#bcText").value=v;
+      $("#bcDraftNote").hidden=false;
+    }
+  }catch{ /* nothing to restore */ }
+}
+const clearBcDraft=()=>{ try{ localStorage.removeItem(BC_DRAFT); }catch{ /* ignore */ } $("#bcDraftNote").hidden=true; };
+$("#bcDraftDrop").onclick=()=>{ $("#bcText").value=""; clearBcDraft(); bcRefresh(); bcNameHint(); };
+
 async function pollBroadcast(){
   clearTimeout(bcTimer);
+  // Nothing to show if the tab is not open and nothing is sending. A send in
+  // progress keeps polling whatever is on screen, so switching away and back
+  // does not lose the progress.
+  if(view!=="bc" && !bcRunning) return;
   try{
     const st=await (await fetch("/api/broadcast/status")).json();
+    lastBcStatus=st;
     bcRunning=Boolean(st.running);
     renderBcProgress(st); bcRefresh();
     // Recall only makes sense while something is still out there.
     const recallable=(st.results||[]).some(r=>r.state==="sent"&&r.messageId);
     $("#bcRecall").hidden = st.running || !recallable || st.dryRun;
-    if(st.running) bcTimer=setTimeout(pollBroadcast,1000);
-  }catch{ bcTimer=setTimeout(pollBroadcast,3000); }
+    const stop=$("#bcStop");
+    stop.hidden = !st.running;
+    stop.disabled = Boolean(st.stopping);
+    stop.textContent = st.stopping ? "Stopping…" : "⏹ Stop sending";
+    // While something is sending, every second. Otherwise keep a slow pulse
+    // going for as long as the tab is open: a broadcast can be started from the
+    // phone, through the relay group, and the dashboard used to show nothing at
+    // all until somebody switched tabs and back.
+    bcTimer=setTimeout(pollBroadcast, st.running ? 1000 : 4000);
+  }catch{ bcTimer=setTimeout(pollBroadcast,6000); }
 }
 
 /* ---------------- live WhatsApp ---------------- */

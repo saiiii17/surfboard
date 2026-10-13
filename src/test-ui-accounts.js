@@ -5,8 +5,8 @@
 // dashboard has always been tested. This one needs an admin and a customer.
 const puppeteer = require("puppeteer");
 const URL = process.env.UI_TEST_URL || "http://localhost:4328";
-const ADMIN = { email: process.env.TEST_ADMIN_EMAIL || "owner@test.com", password: process.env.TEST_ADMIN_PASSWORD || "adminpass123" };
-const CUST = { email: "broker@test.com", password: "brokerpass1" };
+const ADMIN = { email: process.env.TEST_ADMIN_EMAIL || "owner@test.com", password: process.env.TEST_ADMIN_PASSWORD || "a long admin phrase" };
+const CUST = { email: "broker@test.com", password: "a quiet harbour 11" };
 
 let pass = 0, fail = 0;
 const ok = (n, c, d = "") => { c ? (pass++, console.log(`  ok   ${n}`)) : (fail++, console.log(`  FAIL ${n}${d ? "\n       " + d : ""}`)); };
@@ -201,7 +201,7 @@ const wait = (ms) => new Promise(r => setTimeout(r, ms));
     const pendingEmail = `pending${Date.now()}@test.com`;
     await p.evaluate(async (email) => {
       await fetch("/api/register", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password: "pendingpass1", name: "Waiting Person" }) });
+        body: JSON.stringify({ email, password: "a quiet harbour 12", name: "Waiting Person" }) });
     }, pendingEmail);
 
     await p.click("#tab-ac");
@@ -209,11 +209,18 @@ const wait = (ms) => new Promise(r => setTimeout(r, ms));
     const list = await p.$eval("#acList", e => e.innerText);
     ok("the accounts are listed", list.includes("broker@test.com"), list.slice(0, 120));
     ok("whoever is waiting is shown first", /waiting for approval/i.test(list), list.slice(0, 120));
+    // The account's own sign-in and data now live under Security, where a
+    // customer can reach them too -- they are controls over your own data, not
+    // administration of anybody else's.
+    await p.click("#tab-se");
+    await wait(1800);
     ok("the admin's own account is named", (await p.$eval("#acWho", e => e.textContent)).includes(ADMIN.email));
     ok("2FA shows as off to begin with",
        (await p.$eval("#tfState", e => e.textContent)).toLowerCase().includes("off"));
     ok("running customer sessions are reported",
        (await p.$eval("#acWorkers", e => e.innerText)).length > 0);
+    await p.click("#tab-ac");
+    await wait(900);
 
     // Approving from the screen must actually change the account.
     const before = await p.evaluate(async () => (await (await fetch("/api/users")).json())

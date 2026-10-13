@@ -1,6 +1,9 @@
 # secrets & local state
 .env
 .env.*
+# The template is meant to be shared; it holds names and comments, no values.
+!.env.example
+railway-env.txt
 PASSWORD.txt
 **/PASSWORD.txt
 node_modules/
@@ -30,3 +33,10 @@ data/uploads/
 data/last-broadcast.json
 data/broadcast-lists.json
 
+
+# Encryption and session-signing keys. These must never reach the repository:
+# with the data key, every encrypted file on the volume opens.
+data/keys/
+*.key
+data/audit/
+data/sessions.json

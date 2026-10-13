@@ -19,6 +19,18 @@ const DEAD_PAGE = /detached Frame|Target closed|Session closed|Execution context
 
 const { createSupervisor } = require("./wa-supervisor");
 
+// DATA_DIR is the one place all of this lives by default, so moving it moves
+// everything together. These used to default to ../data independently of it,
+// which meant setting DATA_DIR alone moved the encryption key and left the
+// data behind -- and the next boot could not read its own accounts.
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
+
+// Everything this file keeps on disk goes through crypt: the broadcast lists are
+// clients' names and phone numbers, and the last-broadcast record holds the text
+// that was sent. A file written before encryption existed is read as plain JSON
+// and encrypted on the next write, so nothing needs migrating by hand.
+const crypt = require("./crypt");
+
 // Connect / Unlink / Force reset are the primary feature: they have to work
 // on the 1200th press as reliably as the first. The reason they did not is
 // that every one of them leaves asynchronous work behind -- a destroy(), a
@@ -112,7 +124,7 @@ function containerMemory() {
 // Overridable like the other data files: a second instance (a test, a dev
 // copy) must not share this one. A test that unlinked its own isolated server
 // cleared the chosen groups out from under a live session using the default.
-const WATCH_FILE = process.env.WATCH_FILE || path.join(__dirname, "..", "data", "watched-groups.json");
+const WATCH_FILE = process.env.WATCH_FILE || path.join(DATA_DIR, "watched-groups.json");
 
 // Ceiling on a single group's history pull. Whatever it has managed to capture
 // by then is already written to the store, so a timeout costs progress, never
@@ -138,7 +150,7 @@ const DEFAULT_GROUPS = Object.freeze({
 // pulled, and the instructions must not mention either.
 const BROADCAST_ONLY = process.env.BROADCAST_ONLY === "1";
 
-const LINKED_FLAG = process.env.LINKED_FLAG || path.join(__dirname, "..", "data", "linked.flag");
+const LINKED_FLAG = process.env.LINKED_FLAG || path.join(DATA_DIR, "linked.flag");
 function markLinked(on) {
   try {
     if (on) { fs.mkdirSync(path.dirname(LINKED_FLAG), { recursive: true }); fs.writeFileSync(LINKED_FLAG, new Date().toISOString()); }
@@ -154,7 +166,7 @@ function wasLinked() {
 // unreachable: the pipelines look them up by group name.
 function loadWatched() {
   try {
-    const w = JSON.parse(fs.readFileSync(WATCH_FILE, "utf8"));
+    const w = crypt.readJson(WATCH_FILE, null) || {};
     if (w.c5) process.env.C5_GROUP = w.c5;
     if (w.c3) process.env.C3_GROUP = w.c3;
     return { c5: w.c5 || "", c3: w.c3 || "", since: w.since || "" };
@@ -165,8 +177,7 @@ function loadWatched() {
 
 function saveWatched(w) {
   try {
-    fs.mkdirSync(path.dirname(WATCH_FILE), { recursive: true });
-    fs.writeFileSync(WATCH_FILE, JSON.stringify(w, null, 2));
+    crypt.writeJson(WATCH_FILE, w);
   } catch {
     /* non-fatal */
   }
@@ -1380,7 +1391,7 @@ async function shutdown() {
 // fired at many chats at once is exactly the pattern WhatsApp flags as spam,
 // and an unofficial client is the easiest kind to ban.
 // ---------------------------------------------------------------------------
-const BROADCAST_FILE = process.env.BROADCAST_FILE || path.join(__dirname, "..", "data", "broadcast-targets.json");
+const BROADCAST_FILE = process.env.BROADCAST_FILE || path.join(DATA_DIR, "broadcast-targets.json");
 // Named lists: "Brokers", "Owners", "Team". The single tag list came first, so
 // it is migrated into a list called "Main list" the first time this runs and
 // the old file is left untouched as a fallback.
@@ -1392,7 +1403,7 @@ const newId = () => `l${Date.now().toString(36)}${Math.random().toString(36).sli
 
 function readLists() {
   try {
-    const raw = JSON.parse(fs.readFileSync(LISTS_FILE, "utf8"));
+    const raw = crypt.readJson(LISTS_FILE, null);
     if (Array.isArray(raw) && raw.length) {
       return raw.map((l) => ({ id: String(l.id || newId()), name: String(l.name || "Untitled").slice(0, 60),
         chats: Array.isArray(l.chats) ? l.chats.filter((c) => c && c.id) : [] }));
@@ -1402,8 +1413,7 @@ function readLists() {
 }
 
 function writeLists(lists) {
-  fs.mkdirSync(path.dirname(LISTS_FILE), { recursive: true });
-  fs.writeFileSync(LISTS_FILE, JSON.stringify(lists, null, 2));
+  crypt.writeJson(LISTS_FILE, lists);
   return lists;
 }
 
@@ -1413,7 +1423,7 @@ function loadLists() {
   // First run: adopt whatever the single list held so nothing is lost.
   let chats = [];
   try {
-    const old = JSON.parse(fs.readFileSync(BROADCAST_FILE, "utf8"));
+    const old = crypt.readJson(BROADCAST_FILE, null);
     if (Array.isArray(old)) chats = old.filter((t) => t && t.id);
   } catch { /* no old file */ }
   return writeLists([{ id: "main", name: "Main list", chats }]);
@@ -1972,24 +1982,214 @@ async function probeLid(lid) {
   }, String(lid));
 }
 
+// The in-page half of listChats, kept as a string so a test can run it against
+// a stand-in for WhatsApp's collections. Two attempts at guessing these field
+// names made the chat list worse rather than better, so the logic is now
+// exercised outside the browser before it ever reaches a real account.
+const LIST_CHATS_JS = `
+  function __listChats(C, M, WF) {
+    const ser = (v) => { try { return String((v && (v._serialized || v)) || ""); } catch (e) { return ""; } };
+    // Every field below is a getter on WhatsApp's model and a getter on this
+    // build can throw. Read each one in its own try: without that, a single
+    // awkward chat takes down the whole list and the app shows groups only.
+    const get = (fn) => { try { const v = fn(); return v == null ? "" : String(v); } catch (e) { return ""; } };
+
+    // A display title WhatsApp had to fall back to the phone number for is not
+    // a name, so it must not win over a real one sitting on a contact record.
+    const isNumber = (s) => /^[+(\\s]*\\d[\\d\\s()\\u2011.-]*$/.test(String(s || "").trim());
+    const firstNamed = (vals) => {
+      for (const v of vals) { const s = String(v || "").trim(); if (s && !isNumber(s)) return s; }
+      return "";
+    };
+    const nameOf = (ct) => firstNamed([get(() => ct.name), get(() => ct.verifiedName),
+      get(() => ct.pushname), get(() => ct.formattedName), get(() => ct.displayName)]);
+
+    // WhatsApp has moved most one-to-one chats to a linked id, and the contact
+    // record filed under a lid carries no name -- the name is on the contact
+    // filed under the phone number. WhatsApp's own search finds those names,
+    // which is how we know they are there; this list did not, because it only
+    // ever looked at chat.contact. So resolve the number and ask again.
+    const pnOf = (c) => {
+      let pn = "";
+      if (M && typeof M.toPn === "function") { try { pn = ser(M.toPn(c.id)); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.contact && c.contact.phoneNumber); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.historyChatId); } catch (e) { /* next */ } }
+      return pn;
+    };
+    const contactAt = (pn) => {
+      let ct = null;
+      try { ct = C.Contact.get(pn) || null; } catch (e) { /* next shape */ }
+      if (!ct && WF && typeof WF.createWid === "function") {
+        try { ct = C.Contact.get(WF.createWid(pn)) || null; } catch (e) { /* next shape */ }
+      }
+      if (!ct) { try { const ch = C.Chat.get(pn); ct = (ch && ch.contact) || null; } catch (e) { /* give up */ } }
+      return ct;
+    };
+
+    const out = [];
+    for (const c of C.Chat.getModelsArray()) {
+      const id = ser(c.id);
+      if (!id || /@(g\\.us|broadcast|newsletter)$/.test(id)) continue;
+
+      let name = "";
+      try { if (c.contact) name = nameOf(c.contact); } catch (e) { /* keep looking */ }
+      if (!name && /@lid$/.test(id)) {
+        const pn = pnOf(c);
+        if (pn) { const ct = contactAt(pn); if (ct) name = nameOf(ct); }
+      }
+      if (!name) name = firstNamed([get(() => c.formattedTitle), get(() => c.name)]);
+      // Nothing anywhere holds a name for this one, so show the number -- which
+      // is exactly what the list did before any of this was added.
+      if (!name) name = get(() => c.formattedTitle) || get(() => c.name) || id.split("@")[0];
+
+      out.push({ id: id, name: name, isGroup: false });
+    }
+    return out;
+  }
+`;
+
+// Which field actually holds a contact's name on this build, and whether the
+// linked-id detour reaches it. Written because guessing twice made things worse.
+async function probeNames(limit = 12, { onlyNumbers = false } = {}) {
+  if (state.status !== "ready" || !client) throw new Error("WhatsApp is not connected");
+  return client.pupPage.evaluate((n, numbersOnly) => {
+    const C = window.require("WAWebCollections");
+    let M = null; try { M = window.require("WAWebLidMigrationUtils"); } catch (e) { /* older build */ }
+    const ser = (v) => { try { return String((v && (v._serialized || v)) || ""); } catch (e) { return ""; } };
+    const get = (fn) => { try { const v = fn(); return v == null ? null : String(v); } catch (e) { return "THREW: " + e.message.slice(0, 40); } };
+    const hide = (s) => String(s || "").replace(/\d{4,}/g, (d) => d.length + "digits");
+    const out = [];
+    for (const c of C.Chat.getModelsArray()) {
+      const id = ser(c.id);
+      if (!id || /@(g\.us|broadcast|newsletter)$/.test(id)) continue;
+      let pn = "";
+      if (M && typeof M.toPn === "function") { try { pn = ser(M.toPn(c.id)); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.contact && c.contact.phoneNumber); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.historyChatId); } catch (e) { /* next */ } }
+      let pnContact = null;
+      if (pn) { try { pnContact = C.Contact.get(pn) || null; } catch (e) { /* next */ } }
+
+      // Only the ones still showing as digits, which is where the answer is.
+      if (numbersOnly) {
+        const resolved = get(() => c.contact.name) || get(() => c.contact.verifiedName)
+          || get(() => c.contact.pushname) || (pnContact ? get(() => pnContact.name) : "")
+          || get(() => c.formattedTitle);
+        if (resolved && !/^[+(\s]*\d[\d\s()\u2011.-]*$/.test(String(resolved).trim())) continue;
+      }
+      out.push({
+        id: hide(id),
+        formattedTitle: hide(get(() => c.formattedTitle)),
+        chatName: hide(get(() => c.name)),
+        hasContact: get(() => Boolean(c.contact)),
+        contactName: get(() => c.contact.name),
+        pushname: get(() => c.contact.pushname),
+        verifiedName: get(() => c.contact.verifiedName),
+        formattedName: hide(get(() => c.contact.formattedName)),
+        displayName: hide(get(() => c.contact.displayName)),
+        isAddressBook: get(() => c.contact.isAddressBookContact),
+        // The detour: does a contact exist under the resolved number, and does
+        // it hold the name the chat record is missing?
+        resolvedNumber: hide(pn),
+        pnContactFound: Boolean(pnContact),
+        pnContactName: pnContact ? get(() => pnContact.name) : null,
+        pnContactPushname: pnContact ? get(() => pnContact.pushname) : null,
+        pnContactVerified: pnContact ? get(() => pnContact.verifiedName) : null,
+        pnContactNotify: pnContact ? get(() => pnContact.notifyName) : null,
+        pnContactShort: pnContact ? get(() => pnContact.shortName) : null,
+        pnContactAddrBook: pnContact ? get(() => pnContact.isAddressBookContact) : null,
+        // Other places a name is known to live on this build.
+        notifyName: get(() => c.contact.notifyName),
+        shortName: get(() => c.contact.shortName),
+        contactKeys: get(() => Object.keys(c.contact || {}).filter((k) => /name|Name/.test(k)).join(",")),
+        chatKeys: get(() => Object.keys(c).filter((k) => /name|Name|title/i.test(k)).join(",")),
+      });
+      if (out.length >= n) break;
+    }
+    return out;
+  }, Number(limit), Boolean(onlyNumbers));
+}
+
+// Is the address book reaching the chat list at all?
+//
+// The chat list resolves a name by walking from the chat to its contact record.
+// This walks the other way: start from the contacts WhatsApp says are in the
+// address book, and check whether each one's chat is being given that name.
+// A contact with a name whose chat still shows digits is the bug; a chat with
+// no named contact anywhere is simply somebody not in the address book, and
+// showing the number is then correct.
+async function probeAddressBook(limit = 12) {
+  if (state.status !== "ready" || !client) throw new Error("WhatsApp is not connected");
+  return client.pupPage.evaluate((n) => {
+    const C = window.require("WAWebCollections");
+    const ser = (v) => { try { return String((v && (v._serialized || v)) || ""); } catch (e) { return ""; } };
+    const get = (fn) => { try { const v = fn(); return v == null ? "" : String(v); } catch (e) { return ""; } };
+    const hide = (x) => String(x || "").replace(/\d{3,}/g, (d) => d.length + "d");
+    let M = null; try { M = window.require("WAWebLidMigrationUtils"); } catch (e) { /* older build */ }
+
+    const contacts = C.Contact.getModelsArray();
+    const chats = C.Chat.getModelsArray();
+
+    // Index the chats by the phone number they resolve to, so this is one pass
+    // rather than a scan per contact.
+    const byPn = new Map();
+    for (const c of chats) {
+      const id = ser(c.id);
+      byPn.set(id, c);
+      if (!id.endsWith("@lid")) continue;
+      let pn = "";
+      if (M && typeof M.toPn === "function") { try { pn = ser(M.toPn(c.id)); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.contact && c.contact.phoneNumber); } catch (e) { /* next */ } }
+      if (!pn) { try { pn = ser(c.historyChatId); } catch (e) { /* next */ } }
+      if (pn && !byPn.has(pn)) byPn.set(pn, c);
+    }
+
+    const withName = contacts.filter((x) => get(() => x.name));
+    const sample = [];
+    let missing = 0;
+    for (const ct of withName) {
+      const cid = ser(ct.id);
+      const chat = byPn.get(cid) || null;
+      const title = chat ? get(() => chat.formattedTitle) : "";
+      const isNum = /^[+(\s]*\d[\d\s()\u2011.-]*$/.test(String(title).trim());
+      // A named contact whose chat is showing digits: that is the bug.
+      if (chat && isNum) {
+        missing++;
+        if (sample.length < n) sample.push({
+          contactName: get(() => ct.name),
+          contactId: hide(cid),
+          chatId: hide(ser(chat.id)),
+          chatTitle: hide(title),
+          chatContactName: get(() => chat.contact.name),
+          chatContactIsSameRecord: get(() => chat.contact === ct),
+          chatContactId: hide(get(() => ser(chat.contact && chat.contact.id))),
+          addressBook: get(() => ct.isAddressBookContact),
+        });
+      }
+    }
+    return {
+      totalContacts: contacts.length,
+      contactsWithAName: withName.length,
+      totalChats: chats.length,
+      namedContactsWhoseChatShowsDigits: missing,
+      sample,
+    };
+  }, Number(limit));
+}
+
 async function listChats() {
   if (state.status !== "ready" || !client) throw new Error("WhatsApp is not connected");
   if (!state.groups.length) await refreshGroups().catch(() => {});
   const out = new Map();
   for (const g of state.groups) out.set(g.id, { id: g.id, name: g.name, isGroup: true });
   try {
-    const direct = await client.pupPage.evaluate(() => {
+    const direct = await client.pupPage.evaluate(new Function(`
+      ${LIST_CHATS_JS}
       const C = window.require("WAWebCollections");
       if (!C || !C.Chat || typeof C.Chat.getModelsArray !== "function") return [];
-      return C.Chat.getModelsArray()
-        .map((c) => ({ c, id: String((c.id && c.id._serialized) || "") }))
-        .filter(({ id }) => id && !/@(g\.us|broadcast|newsletter)$/.test(id))
-        .map(({ c, id }) => ({
-          id,
-          name: c.formattedTitle || c.name || (c.contact && (c.contact.name || c.contact.pushname)) || id.split("@")[0],
-          isGroup: false,
-        }));
-    });
+      let M = null; try { M = window.require("WAWebLidMigrationUtils"); } catch (e) { /* older build */ }
+      let WF = null; try { WF = window.require("WAWebWidFactory"); } catch (e) { /* older build */ }
+      return __listChats(C, M, WF);
+    `));
     // Store the number, not the linked id, so a chat ticked today can be sent
     // to. Two entries can resolve to the same number, hence the keyed Map.
     // Ids are left exactly as WhatsApp keys them. An earlier version rewrote
@@ -2016,13 +2216,13 @@ async function listChats() {
 //     "sent" confirmation would trigger another broadcast, forever
 //   - messages older than 10 minutes are ignored -- after a reconnect WhatsApp
 //     can deliver a backlog, and last night's message must not go out now
-const RELAY_FILE = process.env.RELAY_FILE || path.join(__dirname, "..", "data", "broadcast-relay.json");
+const RELAY_FILE = process.env.RELAY_FILE || path.join(DATA_DIR, "broadcast-relay.json");
 const RELAY_MAX_AGE_S = Number(process.env.RELAY_MAX_AGE_S || 600);
 const RELAY_REPLY = /^(✅|⚠️|⏳) Broadcast/;
 
 function loadRelay() {
   try {
-    const r = JSON.parse(fs.readFileSync(RELAY_FILE, "utf8"));
+    const r = crypt.readJson(RELAY_FILE, null) || {};
     return { enabled: Boolean(r.enabled && r.sourceId), sourceId: String(r.sourceId || ""),
       sourceName: String(r.sourceName || ""), listId: String(r.listId || "") };
   } catch {
@@ -2038,8 +2238,7 @@ function saveRelay(cfg = {}) {
     listId: String(cfg.listId || "").trim(),
   };
   c.enabled = Boolean(cfg.enabled) && Boolean(c.sourceId);
-  fs.mkdirSync(path.dirname(RELAY_FILE), { recursive: true });
-  fs.writeFileSync(RELAY_FILE, JSON.stringify(c, null, 2));
+  crypt.writeJson(RELAY_FILE, c);
   return c;
 }
 
@@ -2100,6 +2299,42 @@ async function maybeRelay(ev, opts = {}) {
 }
 
 const bc = { running: false, results: [] };
+
+// Stop a broadcast that is part way through. Asked for rather than done: the
+// chat currently being sent to is allowed to complete, because abandoning a
+// send mid-flight is how you end up not knowing whether it went.
+//
+// Anything queued behind it is dropped too -- somebody pressing stop means
+// stop, not "stop this one and start the next".
+function stopBroadcast() {
+  if (!bc.running) return { ok: false, reason: "Nothing is sending" };
+  bc.stopping = true;
+  const dropped = bcQueue.length;
+  bcQueue.length = 0;
+  step("Broadcast: stopping — the chat being sent to now will finish, the rest will not be sent", "warn");
+  return { ok: true, remaining: bc.results.filter((r) => r.state === "waiting").length, droppedQueued: dropped };
+}
+
+// Has this exact message just gone to this exact list? Sending the same thing
+// twice is one of the easier mistakes to make -- a slow send looks like a
+// failed one, and the obvious response is to press Send again. Reported rather
+// than blocked: sometimes you do mean it.
+// Takes the record to compare against, defaulting to the live one, so the
+// decision is a plain function of its inputs and can be checked against a
+// known record rather than only against whatever happened to run last.
+const RESEND_WINDOW_MS = Number(process.env.RESEND_WINDOW_MINUTES || 60) * 60e3;
+function recentlySent(text, listId, record = bc) {
+  const body = String(text || "").trim();
+  if (!body) return null;
+  const when = record && record.finishedAt ? Date.parse(record.finishedAt) : 0;
+  if (!when || Date.now() - when > RESEND_WINDOW_MS) return null;
+  // A rehearsal is not a send, so it must never raise the warning.
+  if (record.dryRun) return null;
+  if (String(record.text || "").trim() !== body) return null;
+  if (listId && String(record.listId || "") !== String(listId)) return null;
+  return { at: record.finishedAt, sent: record.sent, listName: record.listName,
+    minutesAgo: Math.max(1, Math.round((Date.now() - when) / 60000)) };
+}
 function broadcastStatus() {
   return { ...bc, results: bc.results.map((r) => ({ ...r })) };
 }
@@ -2109,7 +2344,7 @@ function broadcastStatus() {
 function restoreLastBroadcast() {
   if (bc.results.length || bc.running) return;
   try {
-    const saved = JSON.parse(fs.readFileSync(LAST_BROADCAST_FILE, "utf8"));
+    const saved = crypt.readJson(LAST_BROADCAST_FILE, null);
     if (saved && Array.isArray(saved.results)) Object.assign(bc, saved, { running: false });
   } catch { /* nothing sent yet */ }
 }
@@ -2254,7 +2489,7 @@ async function recallBroadcast({ dryRun = false } = {}) {
   bc.recalledCount = (bc.recalledCount || 0) + bc.results.reduce((n, r) => n + (r.recalledCount || 0), 0);
   step(`Recalled ${done} message${done === 1 ? "" : "s"}${failed ? `, ${failed} could not be deleted (older than ~2 days, or already gone)` : ""}`,
     failed ? "warn" : "ok");
-  if (!dryRun) { try { fs.writeFileSync(LAST_BROADCAST_FILE, JSON.stringify(broadcastStatus(), null, 2)); } catch { /* best effort */ } }
+  if (!dryRun) { try { crypt.writeJson(LAST_BROADCAST_FILE, broadcastStatus()); } catch { /* best effort */ } }
   return broadcastStatus();
 }
 
@@ -2287,7 +2522,8 @@ async function broadcast(text, { dryRun = false, origin = "app", listId = "", me
   }
 
   Object.assign(bc, {
-    running: true, id: Date.now(), dryRun, origin, text: body,
+    running: true, stopping: false, stoppedAt: null,
+    id: Date.now(), dryRun, origin, text: body,
     mediaId: ids[0] || "", mediaIds: ids, listId: (list && list.id) || "", listName: (list && list.name) || "",
     personalised: hasTokens(body),
     total: targets.length, done: 0, sent: 0, failed: 0,
@@ -2300,6 +2536,18 @@ async function broadcast(text, { dryRun = false, origin = "app", listId = "", me
   (async () => {
     for (let i = 0; i < targets.length; i++) {
       const r = bc.results[i];
+      // Stopped from the app. Checked here, between chats, rather than by
+      // tearing anything down: a send already in flight is allowed to finish,
+      // because a half-sent message is worse than one more sent message. Every
+      // chat not yet reached is marked "stopped" so the screen shows where it
+      // got to, and Recall still works on what did go out.
+      if (bc.stopping) {
+        for (let k = i; k < targets.length; k++) {
+          bc.results[k].state = "stopped";
+          bc.done++;
+        }
+        break;
+      }
       if (!dryRun && (!isCurrent(gen) || state.status !== "ready" || !client)) {
         r.state = "failed"; r.error = "WhatsApp disconnected before this chat was reached";
         bc.failed++; bc.done++;
@@ -2344,16 +2592,23 @@ async function broadcast(text, { dryRun = false, origin = "app", listId = "", me
         await new Promise((res) => setTimeout(res, gap));
       }
     }
+    const stopped = bc.results.filter((r) => r.state === "stopped").length;
     bc.running = false;
+    bc.stopping = false;
+    bc.stopped = stopped;
     bc.finishedAt = new Date().toISOString();
-    if (!dryRun) { try { fs.writeFileSync(LAST_BROADCAST_FILE, JSON.stringify(broadcastStatus(), null, 2)); } catch { /* recall is best effort */ } }
-    step(`Broadcast${dryRun ? " (dry run)" : ""} finished: ${bc.sent} sent${bc.failed ? `, ${bc.failed} failed` : ""}`, bc.failed ? "warn" : "ok");
+    if (!dryRun) { try { crypt.writeJson(LAST_BROADCAST_FILE, broadcastStatus()); } catch { /* recall is best effort */ } }
+    step(`Broadcast${dryRun ? " (dry run)" : ""} ${stopped ? "stopped" : "finished"}: ${bc.sent} sent` +
+      `${bc.failed ? `, ${bc.failed} failed` : ""}${stopped ? `, ${stopped} not sent` : ""}`,
+      bc.failed || stopped ? "warn" : "ok");
     if (origin === "group") {
       const failedNames = bc.results.filter((r) => r.state === "failed").map((r) => r.name);
       const where = bc.listName ? ` (${bc.listName})` : "";
-      await replyInRelay(bc.failed
-        ? `⚠️ Broadcast sent to ${bc.sent} of ${bc.total} chats${where}. Failed: ${failedNames.slice(0, 10).join(", ")}${failedNames.length > 10 ? "…" : ""}`
-        : `✅ Broadcast sent to ${bc.sent} chat${bc.sent === 1 ? "" : "s"}${where}`, { dryRun });
+      await replyInRelay(stopped
+        ? `⏹ Broadcast stopped after ${bc.sent} of ${bc.total} chats${where} — ${stopped} not sent`
+        : bc.failed
+          ? `⚠️ Broadcast sent to ${bc.sent} of ${bc.total} chats${where}. Failed: ${failedNames.slice(0, 10).join(", ")}${failedNames.length > 10 ? "…" : ""}`
+          : `✅ Broadcast sent to ${bc.sent} chat${bc.sent === 1 ? "" : "s"}${where}`, { dryRun });
     }
     runNextQueued();
   })().catch((e) => {
@@ -3213,10 +3468,13 @@ function environmentInfo() {
 }
 
 module.exports = {
+  probeNames, probeAddressBook,
+  // The in-page half, exported so the tests can run it without a browser.
+  LIST_CHATS_JS,
   dryRunSend,
   traceSend,
   shutdown,
   personalise, friendlyNameOf, hasTokens,
   checkSendable,
   sendErrorText,
-  probeLid, saveUpload, recallBroadcast, refreshAcks, loadLists, saveLists, getList, profileOwner, releaseProfileLock, loadRelay, saveRelay, maybeRelay, listChats, loadTags, saveTags, broadcast, broadcastStatus, pageState, clearStaleProfileLockAsync, wipeSessionAsync, start, snapshot, backfill, syncAll, prewarm, environmentInfo, probeModules, tryHydrate, diagnoseHistoryInternals, historySince, openChatByName, inspectAfterOpen, setWatching, logout, send, refreshGroups, importExport, clearStaleProfileLock, wipeSession };
+  probeLid, saveUpload, stopBroadcast, recentlySent, recallBroadcast, refreshAcks, loadLists, saveLists, getList, profileOwner, releaseProfileLock, loadRelay, saveRelay, maybeRelay, listChats, loadTags, saveTags, broadcast, broadcastStatus, pageState, clearStaleProfileLockAsync, wipeSessionAsync, start, snapshot, backfill, syncAll, prewarm, environmentInfo, probeModules, tryHydrate, diagnoseHistoryInternals, historySince, openChatByName, inspectAfterOpen, setWatching, logout, send, refreshGroups, importExport, clearStaleProfileLock, wipeSession };

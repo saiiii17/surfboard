@@ -1,0 +1,186 @@
+
+  /* Inbox: chats beside the conversation, the way a messaging app reads. */
+  .inbox{display:grid;grid-template-columns:300px 1fr;gap:14px;height:calc(100vh - 210px);min-height:420px}
+  .inbox .card{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+  .inbox-list #inChats{flex:1 1 auto;overflow-y:auto;min-height:0}
+  .inrow{display:flex;flex-direction:column;gap:2px;padding:9px 12px;border-bottom:1px solid var(--line2);
+    cursor:pointer;text-align:left;background:none;border-left:0;border-right:0;border-top:0;width:100%;font:inherit;color:inherit}
+  .inrow:hover{background:var(--sunk)}
+  .inrow.on{background:var(--accent-soft)}
+  .inrow .nm{font-weight:600;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .inbox-head{padding:11px 14px;border-bottom:1px solid var(--line);font-weight:600;flex:0 0 auto}
+  .inbox-msgs{flex:1 1 auto;overflow-y:auto;min-height:0;padding:14px;display:flex;flex-direction:column;gap:8px}
+  .bub{max-width:76%;padding:7px 11px;border-radius:12px;font-size:13.5px;line-height:1.5;
+    white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line)}
+  .bub.them{align-self:flex-start;background:var(--sunk)}
+  .bub.me{align-self:flex-end;background:var(--accent-soft);border-color:var(--accent-soft)}
+  .bub .who{display:block;font-size:11.5px;font-weight:600;color:var(--accent);margin-bottom:2px}
+  .bub .when{display:block;font-size:11px;color:var(--faint);margin-top:3px;text-align:right}
+  .bub .kind{color:var(--dim);font-style:italic}
+  .inbox-reply{flex:0 0 auto;display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);align-items:flex-end}
+  .inbox-reply textarea{flex:1;resize:none;max-height:120px;font:inherit;font-size:14px;padding:8px 10px;
+    border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--ink)}
+  @media (max-width:860px){
+    /* One panel at a time on a phone, as a messaging app does. */
+    .inbox{grid-template-columns:1fr;height:auto}
+    .inbox-thread[hidden]{display:none}
+    .inbox.reading .inbox-list{display:none}
+    .inbox-msgs{max-height:52vh}
+  }
+
+
+
+    <button role="tab" id="tab-in" aria-selected="false" aria-label="Inbox" hidden><i aria-hidden="true">📥</i><span class="lg">Inbox</span><span class="sm">Inbox</span></button>
+
+  <section id="v-in" hidden>
+    <div class="bar"><h2>Inbox</h2><span class="sub" id="inMeta">loading…</span>
+      <span class="sub" style="margin-left:auto;font-size:12px">proof of concept — text only, last 40 messages</span></div>
+    <div class="inbox">
+      <div class="card inbox-list">
+        <div style="padding:10px 12px;border-bottom:1px solid var(--line)">
+          <input id="inSearch" placeholder="Search chats…" autocomplete="off" style="width:100%">
+        </div>
+        <div id="inChats"></div>
+      </div>
+      <div class="card inbox-thread">
+        <div class="inbox-head" id="inHead"><span class="sub">Pick a chat on the left</span></div>
+        <div id="inMsgs" class="inbox-msgs"></div>
+        <div class="inbox-reply" id="inReplyBar" hidden>
+          <textarea id="inText" rows="1" placeholder="Type a reply…"></textarea>
+          <button class="btn primary" id="inSend" disabled>Send</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+
+
+
+// ---- Inbox (proof of concept) -----------------------------------------------
+// Read one chat and reply to it. Text only, last 40 messages, no alerts: enough
+// to answer whether this is worth building properly.
+let inChats=[], inOpen=null, inTimer=null;
+
+async function loadInbox(){
+  try{
+    const d=await (await fetch("/api/inbox/chats")).json();
+    inChats=d.chats||[];
+    $("#inMeta").textContent = d.connected
+      ? `${inChats.length} chats`
+      : `not connected — ${d.reason||"link WhatsApp first"}`;
+  }catch{ $("#inMeta").textContent="could not load chats"; }
+  renderInChats();
+  pollInbox();
+}
+
+function renderInChats(){
+  const q=$("#inSearch").value.trim().toLowerCase();
+  const host=$("#inChats"); host.innerHTML="";
+  const rows=inChats.filter(c=>!q||String(c.name).toLowerCase().includes(q)).slice(0,400);
+  for(const c of rows){
+    const b=el("button","inrow"+(inOpen&&inOpen.id===c.id?" on":""));
+    b.type="button";
+    b.append(el("span","nm",(c.isGroup?"👥 ":"")+c.name));
+    b.append(el("span","sub",c.isGroup?"group":"chat"));
+    b.onclick=()=>openChat(c);
+    host.append(b);
+  }
+  if(!rows.length) host.append(el("div","empty",q?"No chat matches that.":"No chats — connect WhatsApp first."));
+}
+$("#inSearch").oninput=renderInChats;
+
+async function openChat(c){
+  inOpen={id:c.id,name:c.name,isGroup:c.isGroup};
+  renderInChats();
+  $("#inHead").textContent=(c.isGroup?"👥 ":"")+c.name;
+  $("#inMsgs").innerHTML="";
+  // Clear the drawn-signature too. Without this, re-opening a chat wiped the
+  // thread to "opening…" and renderThread then saw an unchanged signature and
+  // skipped the redraw — the chat looked like it had lost its history.
+  delete $("#inMsgs").dataset.sig;
+  $("#inMsgs").append(el("div","load","opening…"));
+  $("#inReplyBar").hidden=false;
+  document.querySelector(".inbox").classList.add("reading");
+  await refreshThread();
+  $("#inText").focus();
+}
+
+async function refreshThread(){
+  if(!inOpen) return;
+  const asked=inOpen.id;
+  try{
+    const r=await fetch(`/api/inbox/messages?id=${encodeURIComponent(asked)}&limit=40`);
+    const d=await r.json();
+    if(!inOpen||inOpen.id!==asked) return;   // they moved on while it loaded
+    if(!r.ok){ $("#inMsgs").innerHTML=""; $("#inMsgs").append(el("div","empty",d.error||"Could not open that chat")); return; }
+    renderThread(d.messages||[], d);
+  }catch{ /* keep what is on screen */ }
+}
+
+function renderThread(msgs, meta){
+  const host=$("#inMsgs");
+  // Only redraw when something changed, or it fights the scroll position.
+  const sig=msgs.map(m=>m.id+":"+m.ack).join("|");
+  if(host.dataset.sig===sig) return;
+  host.dataset.sig=sig;
+  host.innerHTML="";
+  if(!msgs.length){
+    // An empty thread is nearly always WhatsApp not having decrypted the chat on
+    // this device yet, not an empty conversation. Say which.
+    host.append(el("div","empty", meta&&meta.inMemory===0
+      ? "WhatsApp has not loaded this chat on this device yet. Open it once on your phone, then try again."
+      : "Nothing in the last stretch of this chat."));
+    return;
+  }
+  for(const m of msgs){
+    const b=el("div","bub "+(m.fromMe?"me":"them"));
+    if(m.who&&!m.fromMe) b.append(el("span","who",m.who));
+    // Anything we cannot render is named, never dropped: a thread that silently
+    // omits a voice note is a thread you cannot trust.
+    if(m.label) b.append(el("span","kind",`[${m.label}]${m.body?" ":""}`));
+    if(m.body) b.append(document.createTextNode(m.body));
+    if(!m.body&&!m.label) b.append(el("span","kind","[no text]"));
+    const t=new Date((m.at||0)*1000);
+    // Ticks belong to something you sent. A call record or a group notice has
+    // no delivery state, and marking one "delivered" reads as a bug.
+    const carries=!["call_log","gp2","revoked","ciphertext"].includes(m.type);
+    const tick=(m.fromMe&&carries)?(m.ack>=3?" ✓✓":m.ack>=2?" ✓✓":" ✓"):"";
+    b.append(el("span","when",(isFinite(t)?t.toLocaleString([], {day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"")+tick));
+    host.append(b);
+  }
+  host.scrollTop=host.scrollHeight;
+}
+
+// He said he checks himself, so this is a gentle refresh rather than alerts.
+function pollInbox(){
+  clearTimeout(inTimer);
+  inTimer=setTimeout(async()=>{
+    if(view==="in"&&inOpen) await refreshThread();
+    pollInbox();
+  },4000);
+}
+
+$("#inText").oninput=()=>{
+  const t=$("#inText");
+  t.style.height="auto"; t.style.height=Math.min(t.scrollHeight,120)+"px";
+  $("#inSend").disabled=!t.value.trim()||!inOpen;
+};
+$("#inText").addEventListener("keydown",(e)=>{
+  if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); if(!$("#inSend").disabled) $("#inSend").click(); }
+});
+
+$("#inSend").onclick=async()=>{
+  const text=$("#inText").value.trim();
+  if(!text||!inOpen) return;
+  const btn=$("#inSend"); btn.disabled=true;
+  try{
+    const r=await fetch("/api/inbox/send",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({id:inOpen.id,text})});
+    const d=await r.json();
+    if(!r.ok){ toast(d.error||"Could not send"); btn.disabled=false; return; }
+    $("#inText").value=""; $("#inText").style.height="auto";
+    $("#inMsgs").dataset.sig="";        // force a redraw so the reply appears
+    await refreshThread();
+  }catch{ toast("Could not send"); }
+  btn.disabled=true;
+};

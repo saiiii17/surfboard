@@ -66,6 +66,14 @@
     h1{font-size:23px} main{padding-top:22px} header nav a{padding:5px 7px;font-size:13px}
     table{font-size:14px} th,td{padding:8px 7px}
   }
+  .y{color:var(--good);font-weight:600;white-space:nowrap}
+  .n{color:var(--bad);font-weight:600;white-space:nowrap}
+  table.acc td:nth-child(2){width:1%;white-space:nowrap}
+  .stack{display:grid;gap:9px;margin:0 0 4px}
+  .stack div{display:flex;gap:10px;align-items:flex-start;line-height:1.55}
+  .stack b{flex:0 0 auto}
+  .stack .t{font-size:15px}
+  .stack .t em{display:block;color:var(--dim);font-size:13.5px;font-style:normal;margin-top:1px}
 </style>
 </head>
 <body>
@@ -84,10 +92,11 @@
     <p class="lede">What we hold, why, who else can see it, and how to have it deleted.</p>
 
     <div class="note">
-      <p><b>The short version.</b> We hold your WhatsApp messages and contacts so the service can work.
-      We do not sell them, advertise against them, or use them to train anything. Each customer's data is
-      kept apart from every other customer's. Ask us to delete your account and it goes, along with your
-      lists and your message history.</p>
+      <p><b>The short version.</b> We hold your WhatsApp session and the lists you build so the service can
+      work. Everything we store is encrypted on disk. We do not sell it, advertise against it, or use it to
+      train anything. Each customer's data is kept apart from every other customer's — and that is enforced
+      by how the software is built, not by a promise. You can download everything we hold from inside the
+      app at any time, and you can delete the lot yourself without asking us.</p>
     </div>
 
     <h2>Who is responsible for your data</h2>
@@ -96,6 +105,20 @@
         Contact: <a href="mailto:ops@dialinai.com">ops@dialinai.com</a>
       </address>
     </div>
+
+    <h2>What your account can reach — and what it cannot</h2>
+    <p>Your account reaches your own data and nothing else. The row marked
+    <span class="n">No</span> is not merely hidden from you: there is no route from your account to that
+    data at all, which is a different and much stronger claim. The same table is in the app under
+    <b>Security</b>.</p>
+    <table class="acc">
+      <tr><th>Data</th><th>Your account</th><th>Why</th></tr>
+      <tr><td>Your own broadcast lists, and the names and numbers in them</td><td class="y">Yes</td><td>You built them. They are stored for your account alone.</td></tr>
+      <tr><td>Your own linked WhatsApp and its chats</td><td class="y">Yes</td><td>Your number. You link it and you unlink it.</td></tr>
+      <tr><td>Your attachments, broadcast history and delivery marks</td><td class="y">Yes</td><td>So you can see what went out and recall it.</td></tr>
+      <tr><td>Your sign-in and your password</td><td class="y">Yes</td><td>Yours to change. The password itself is never stored, only a one-way hash it cannot be recovered from.</td></tr>
+      <tr><td>Anyone else's lists, chats, numbers or attachments</td><td class="n">No</td><td>Each account's WhatsApp runs in a separate operating-system process, started with paths to that account's directories and no others. A mistake in our code cannot reach across, because the process holds no path to reach with.</td></tr>
+    </table>
 
     <h2>What we hold</h2>
     <table>
@@ -107,7 +130,20 @@
       <tr><td>Messages you broadcast, and their delivery marks</td><td>To show what was sent, and to let you recall it</td><td>Until the account is deleted</td></tr>
       <tr><td>Images and files you attach</td><td>To send them</td><td>Deleted once sent; removed with the account</td></tr>
       <tr><td>Messages from groups you choose to monitor</td><td>Only for accounts using the monitoring feature. Customers who only broadcast have none of this</td><td>Until the account is deleted</td></tr>
-      <tr><td>A sign-in cookie</td><td>To keep you signed in for 30 days. There is no advertising or analytics cookie of any kind</td><td>30 days</td></tr>
+      <tr><td>A sign-in cookie</td><td>To keep you signed in. It holds a random identifier and nothing else — no name, no account number, nothing readable. There is no advertising or analytics cookie of any kind</td><td>12 hours idle, 30 days maximum</td></tr>
+      <tr><td>A minimal security log</td><td>So an intrusion can be detected. It records <em>that</em> a sign-in happened or a broadcast was sent and how many it reached — never a word of what was said, and phone numbers in it are one-way fingerprints. Ask us and we will tell you what it holds for you</td><td>Removed automatically after about 13 months</td></tr>
+    </table>
+    <p class="sub">Those windows are not aspirations. A job inside the service deletes anything past them,
+    daily, without anyone having to remember.</p>
+
+    <h3 style="font-size:17px;margin:22px 0 8px">Taken away on a timer</h3>
+    <table>
+      <tr><th>What</th><th>Gone after</th></tr>
+      <tr><td>Attachments you have already sent</td><td>30 days</td></tr>
+      <tr><td>Captured chat days (monitoring accounts only)</td><td>1 year</td></tr>
+      <tr><td>Generated digests</td><td>120 days</td></tr>
+      <tr><td>The security log</td><td>400 days</td></tr>
+      <tr><td>Your lists and your account</td><td>Not on a timer — they stay until you delete them</td></tr>
     </table>
 
     <h2>What we never do</h2>
@@ -117,6 +153,9 @@
       <li>Use your messages or contacts to train machine-learning models</li>
       <li>Read your chats except where needed to run or fix the service</li>
       <li>Message anyone on your behalf unless you pressed Send, or posted in a broadcast group you set up</li>
+      <li>Keep a copy of your messages in our security log — it holds counts and lengths, and phone numbers
+          in it are one-way fingerprints that cannot be turned back into numbers</li>
+      <li>Store a password, yours or anyone's, in a form that could be turned back into the password</li>
     </ul>
 
     <h2>Keeping customers apart</h2>
@@ -134,20 +173,83 @@
       <tr><td>Anthropic</td><td>Summarising monitored groups, for the administrator's account only</td><td>Only text from monitored groups. <b>No customer broadcast data is sent to any AI service.</b></td></tr>
     </table>
 
-    <h2>Your rights</h2>
-    <p>You can ask us to show you what we hold, correct it, delete it, or send it to you in a portable form.
-    Write to the contact address above and we will answer within 30 days.</p>
-    <p>You can delete most of it yourself: unlinking your WhatsApp removes the session, removing a chat from a
-    list removes it, and asking us to delete your account removes everything.</p>
+    <h2>Your rights, and how to use them without asking us</h2>
+    <p>Most of these are buttons in the app rather than requests to a support address. Sign in and open
+    <b>Security</b>:</p>
+    <div class="stack">
+      <div><b>📥</b><span class="t">Download everything we hold
+        <em>One file: your account and your lists, with every name and number in them. No request, no
+        waiting period.</em></span></div>
+      <div><b>🗑️</b><span class="t">Delete your account and all of it
+        <em>Your lists, your attachments, your linked WhatsApp session and the account itself, permanently.
+        You type your password and the word DELETE, and it is gone — there is no copy and no grace period.</em></span></div>
+      <div><b>🔑</b><span class="t">Change your password
+        <em>Which also signs out every other browser your account is signed in on — the usual reason to
+        change a password being that somebody else might have it.</em></span></div>
+    </div>
+
+    <p>To correct something we hold, or if any of the above does not work for you, write to the contact
+    address above and we will answer within 30 days.</p>
 
     <h2>Security</h2>
+    <p>Specifics rather than adjectives, because "industry-standard security" tells you nothing you can check.</p>
+
+    <h3 style="font-size:17px;margin:20px 0 8px">The data itself</h3>
     <ul>
-      <li>Everything travels over HTTPS</li>
-      <li>Passwords are stored only as salted scrypt hashes</li>
-      <li>Administrator accounts require a second factor from an authenticator app</li>
-      <li>Sign-in attempts are rate limited</li>
-      <li>Suspending an account signs it out immediately, not when its session expires</li>
+      <li><b>Encrypted on disk.</b> Your accounts, your broadcast lists with every name and number in them,
+        the record of what was last broadcast and to whom, your sessions and the security log are all
+        encrypted with AES-256-GCM under a key held outside the storage it protects. A copied volume or a
+        leaked backup does not open.</li>
+      <li><b>What is not encrypted, stated plainly.</b> The image or document you attach to a broadcast is
+        stored as the file itself until it is sent and then deleted within 30 days, and for monitoring
+        accounts the captured chat archive is stored as plain text. Both sit on an encrypted volume behind
+        the host's own access controls, but we are not going to claim more than that. Everything that
+        identifies a person — names, numbers, addresses, credentials — is in the encrypted set above.</li>
+      <li><b>Tampering is detected, not absorbed.</b> GCM authenticates as well as encrypts, so a file
+        altered on the disk refuses to open rather than quietly decrypting to something else.</li>
+      <li><b>Passwords are never stored.</b> Only a salted scrypt hash, deliberately slow to compute, from
+        which the password cannot be recovered. Comparisons are constant-time.</li>
+      <li><b>Two-factor secrets are sealed separately</b> inside the account record, so even a decrypted
+        copy of the accounts file does not hand over anybody's codes.</li>
     </ul>
+
+    <h3 style="font-size:17px;margin:20px 0 8px">Getting in</h3>
+    <ul>
+      <li><b>Everything travels over HTTPS</b>, and browsers are told to refuse plain HTTP for two years
+        (HSTS).</li>
+      <li><b>Administrator accounts require a second factor</b> from an authenticator app.</li>
+      <li><b>Passwords follow NIST SP 800-63B:</b> a twelve-character minimum and a check against what
+        attackers try first — including the same password padded out with digits — rather than the old
+        capital-plus-digit rule that pushes people towards <i>Passw0rd!</i></li>
+      <li><b>Guessing is throttled two ways.</b> By address, and — because an address can be spoofed — by
+        account: five failures and the account stops answering for fifteen minutes, then an hour, then six.</li>
+      <li><b>Sessions are held on the server and can be taken away.</b> The cookie carries a 256-bit random
+        identifier and no information. It expires after 12 hours idle and 30 days absolute, and both are
+        enforced by us rather than trusted to the cookie.</li>
+      <li><b>A session is tied to the browser that created it.</b> A cookie copied onto another machine is
+        refused — and the session is destroyed rather than merely denied, because a replay is a signal and
+        not a mistake.</li>
+      <li><b>Changing your password ends every other session.</b> So does turning on two-factor. Suspending
+        an account ends its sessions immediately, rather than waiting for a cookie to expire.</li>
+    </ul>
+
+    <h3 style="font-size:17px;margin:20px 0 8px">The application</h3>
+    <ul>
+      <li><b>Access is decided before any handler runs</b>, from the request path alone, and it denies by
+        default — a route nobody has deliberately opened is closed. Forgetting to list one shows up as a
+        refusal for whoever added it, never as a leak.</li>
+      <li><b>A strict content security policy</b> with a fresh single-use nonce on every page. Script that
+        did not come from us cannot run, and nothing on the page can send anything to another origin.</li>
+      <li><b>Requests from other sites cannot change anything</b> — the origin of every write is checked, on
+        top of a same-site session cookie.</li>
+      <li><b>Nothing sensitive is cacheable</b>, framable, or allowed to leak a URL in a referrer.</li>
+      <li><b>A security log is kept</b> — sign-ins, failures, lockouts, approvals, broadcasts, exports,
+        deletions — with message text excluded and phone numbers fingerprinted. It exists so an intrusion
+        can be noticed, and it is removed on a timer like everything else.</li>
+    </ul>
+    <p class="sub">Each of these is covered by automated tests that try to break it: tests that replay a
+    stolen cookie, forge a cross-site write, read another customer's data, and check that a file on disk
+    cannot be read. A claim on this page that stopped being true would fail a test before it reached you.</p>
     <p class="sub">No service can promise it will never be breached. If one affects you, we will tell you
     what happened and what to do, without waiting to be asked.</p>
 

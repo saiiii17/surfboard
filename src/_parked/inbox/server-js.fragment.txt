@@ -1,0 +1,50 @@
+  // ---- Inbox (proof of concept) -------------------------------------------
+  // Not listed in authz.js, so it is admin-only by default -- which is what a
+  // route that reads private conversations should be.
+  if (url.pathname === "/api/inbox/chats") {
+    try { return json(res, 200, { connected: true, chats: await live.listChats() }); }
+    catch (e) { return json(res, 200, { connected: false, reason: e.message, chats: [] }); }
+  }
+
+  if (url.pathname === "/api/inbox/messages") {
+    const id = url.searchParams.get("id") || "";
+    if (!id) return json(res, 400, { error: "Which chat?" });
+    // Opening a conversation is the most sensitive read in the app, so it is on
+    // the record -- by chat fingerprint, so the log says "this conversation was
+    // opened" without naming who it was with. The thread polls every few
+    // seconds, so only the first open in a stretch is written.
+    noteInboxOpen(who, ip, id);
+    try {
+      return json(res, 200, await live.inboxMessages(id, Number(url.searchParams.get("limit") || 40)));
+    } catch (e) {
+      return json(res, 400, { error: String((e && e.message) || e) });
+    }
+  }
+
+  if (url.pathname === "/api/inbox/send" && req.method === "POST") {
+    const { id, text } = await readBody(req);
+    if (!id) return json(res, 400, { error: "Which chat?" });
+    try {
+      const out = await live.sendToChat(id, text);
+      // Which conversation, and how long the reply was. Not what it said.
+      audit.record("inbox.replied", { actor: who, ip, detail: { chat: crypt.fingerprint(id, "chat"), characters: String(text || "").length } });
+      return json(res, 200, out);
+    } catch (e) { return json(res, 400, { error: live.sendErrorText(e) }); }
+  }
+
+
+// The inbox thread refreshes every few seconds while it is open. One audit line
+// per refresh would bury everything else, so an open is recorded once and then
+// not again for the same conversation within the hour.
+const inboxSeen = new Map();
+function noteInboxOpen(who, ip, chatId) {
+  try {
+    const key = `${who ? who.id : "?"}:${chatId}`;
+    const last = inboxSeen.get(key) || 0;
+    if (Date.now() - last < 3600e3) return;
+    inboxSeen.set(key, Date.now());
+    if (inboxSeen.size > 2000) inboxSeen.clear();
+    require("./audit").record("inbox.opened", { actor: who, ip, detail: { chat: require("./crypt").fingerprint(chatId, "chat") } });
+  } catch { /* an audit miss must never stop a read */ }
+}
+

@@ -113,6 +113,7 @@ const server = http.createServer(async (req, res) => {
         personalised: live.hasTokens(text),
         samples: chats.slice(0, 3).map((c) => ({ name: c.name, text: live.personalise(text, c) })),
         more: Math.max(0, chats.length - 3),
+        alreadySent: live.recentlySent(text, listId || ""),
       });
     }
 
@@ -136,6 +137,11 @@ const server = http.createServer(async (req, res) => {
         dryRun: Boolean(dryRun), listId: listId || "", mediaId: mediaId || "",
         mediaIds: Array.isArray(mediaIds) ? mediaIds : [],
       }));
+    }
+
+    if (url.pathname === "/api/broadcast/stop" && req.method === "POST") {
+      const out = live.stopBroadcast();
+      return json(res, out.ok ? 200 : 400, out.ok ? out : { error: out.reason });
     }
 
     if (url.pathname === "/api/broadcast/recall" && req.method === "POST") {

@@ -8,12 +8,14 @@
     "digest": "node src/cli.js",
     "today": "node src/cli.js latest",
     "send": "node src/send-daily.js",
-    "test": "node src/test-extract.js && node src/c3/test-c3.js && node src/test-source.js && node src/test-supervisor.js && node src/test-store.js && node src/test-edits.js && node src/test-broadcast.js && node src/test-authz.js && node src/test-workers.js && node src/test-auth.js && node src/test-shutdown.js",
+    "test": "node src/test-extract.js && node src/c3/test-c3.js && node src/test-source.js && node src/test-supervisor.js && node src/test-store.js && node src/test-edits.js && node src/test-broadcast.js && node src/test-authz.js && node src/test-workers.js && node src/test-auth.js && node src/test-shutdown.js && node src/test-security.js",
     "test:ui": "node src/test-ui.js",
     "test:lifecycle": "node src/test-lifecycle.js",
     "c3": "node src/c3/cli.js",
     "c3:compare": "node src/c3/compare.js",
-    "test:ui:accounts": "node src/test-ui-accounts.js"
+    "test:ui:accounts": "node src/test-ui-accounts.js",
+    "test:ui:security": "node src/test-ui-security.js",
+    "test:ui:broadcast": "node src/test-ui-broadcast.js"
   },
   "keywords": [],
   "author": "",

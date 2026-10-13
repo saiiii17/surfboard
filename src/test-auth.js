@@ -12,13 +12,14 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const crypt = require("./crypt");
 
 const PORT = 4399;
 const BASE = `http://localhost:${PORT}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "auth-test-"));
 
 const ADMIN = { email: "owner@example.com", password: "adminpassword1" };
-const CUST = { email: "broker@example.com", password: "customerpass1", name: "A Customer" };
+const CUST = { email: "broker@example.com", password: "a customer phrase", name: "A Customer" };
 
 const srv = spawn(process.execPath, [path.join(__dirname, "server.js")], {
   env: {
@@ -145,12 +146,12 @@ const authz = require("./authz");
     const p2 = (path_, body) => fetch(B2 + path_, { method: "POST", redirect: "manual",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-    const reg = await p2("/api/register", { email: "walkup@example.com", password: "walkuppass1", name: "Walk Up" });
+    const reg = await p2("/api/register", { email: "walkup@example.com", password: "a quayside morning", name: "Walk Up" });
     const rd = await reg.json();
     assert.strictEqual(reg.status, 200, JSON.stringify(rd));
     assert.strictEqual(rd.pending, false, "with open sign-up nobody waits");
 
-    const login = await p2("/api/login", { email: "walkup@example.com", password: "walkuppass1" });
+    const login = await p2("/api/login", { email: "walkup@example.com", password: "a quayside morning" });
     assert.strictEqual(login.status, 200, "they should be able to sign in straight away");
     const cookie = String(login.headers.get("set-cookie") || "").split(";")[0];
 
@@ -285,7 +286,13 @@ const authz = require("./authz");
     const cust = list.users.find((u) => u.email === CUST.email);
     const dir = path.join(tmp, "customers", cust.id);
     assert.ok(fs.existsSync(dir), `expected ${dir} to exist`);
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, "broadcast-lists.json"), "utf8"));
+    // Encrypted on disk like everything else, so the name and number are not
+    // readable in the file -- but the worker and the parent share the data key,
+    // so the app can still read it back.
+    const onDisk = fs.readFileSync(path.join(dir, "broadcast-lists.json"));
+    assert.ok(crypt.looksEncrypted(onDisk), "a customer's list should be encrypted at rest");
+    assert.ok(!onDisk.toString("latin1").includes("Their Contact"), "the contact name is readable in the file");
+    const saved = crypt.readJson(path.join(dir, "broadcast-lists.json"), null);
     assert.strictEqual(saved[0].chats[0].name, "Their Contact");
     // And nothing of the broker's is in there.
     const all = fs.readdirSync(dir).join(" ");
@@ -323,10 +330,71 @@ const authz = require("./authz");
     const list = await (await req("/api/users", { headers: { cookie: adminCookie } })).json();
     const cust = list.users.find((u) => u.email === CUST.email);
     await post("/api/users/status", { id: cust.id, status: "suspended" }, adminCookie);
+
+    // Suspension ends their sessions on the server, so the cookie they are
+    // holding stops being a credential rather than merely being refused. The
+    // difference matters: a refused-but-live session would come back to life
+    // the moment the account was reactivated.
     const r = await req("/api/broadcast/lists", { headers: { cookie: custCookie } });
-    assert.strictEqual(r.status, 403, "a suspended session must stop working immediately");
-    assert.match((await r.json()).error, /suspended/);
+    assert.strictEqual(r.status, 401, "a suspended session must stop working immediately");
+
+    // And they are told why when they try to sign in again, rather than being
+    // left to guess why their password stopped working.
+    const again = await (await post("/api/login", { email: CUST.email, password: CUST.password })).json();
+    assert.match(again.error, /suspended/);
+
     await post("/api/users/status", { id: cust.id, status: "active" }, adminCookie);
+    // A new session, since the old one is gone for good.
+    custCookie = cookieOf(await post("/api/login", { email: CUST.email, password: CUST.password }));
+  });
+
+  // Two very different things answer 401: the session is gone, and the password
+  // you just typed into a confirmation box was wrong. The page throws you out
+  // to the sign-in screen for the first, so the second has to be
+  // distinguishable -- otherwise mistyping your current password while changing
+  // it signs you out, which is alarming and loses whatever you were doing.
+  await test("a wrong confirmation password says the session is still alive", async () => {
+    const r = await post("/api/me/password", { current: "not the right one", next: "a perfectly fine phrase" }, custCookie);
+    assert.strictEqual(r.status, 401);
+    assert.strictEqual(r.headers.get("x-session"), "alive",
+      "without this header the page would sign them out over a typo");
+    // And the password is unchanged, so the old one still works.
+    assert.strictEqual((await post("/api/login", { email: CUST.email, password: CUST.password })).status, 200);
+  });
+
+  await test("a genuinely dead session does not claim to be alive", async () => {
+    const r = await req("/api/me/security", { headers: { cookie: "sb_session=" + "z".repeat(43) } });
+    assert.strictEqual(r.status, 401);
+    assert.strictEqual(r.headers.get("x-session"), null);
+  });
+
+  await test("changing a password ends the other sessions but not this one", async () => {
+    // The usual reason to change a password is that somebody might have it.
+    const second = cookieOf(await post("/api/login", { email: CUST.email, password: CUST.password }));
+    const changed = await post("/api/me/password", { current: CUST.password, next: "a different long phrase" }, second);
+    assert.strictEqual(changed.status, 200, (await body(changed)).error);
+
+    // The one that asked still works; the older one does not.
+    assert.strictEqual((await req("/api/me/security", { headers: { cookie: second } })).status, 200);
+    assert.strictEqual((await req("/api/me/security", { headers: { cookie: custCookie } })).status, 401);
+
+    // Put it back so the rest of the suite can still sign in.
+    await post("/api/me/password", { current: "a different long phrase", next: CUST.password }, second);
+    custCookie = cookieOf(await post("/api/login", { email: CUST.email, password: CUST.password }));
+  });
+
+  await test("a customer may export and delete their own data, and only their own", async () => {
+    const mine = await req("/api/me/export", { headers: { cookie: custCookie } });
+    assert.strictEqual(mine.status, 200);
+    const bundle = await body(mine);
+    assert.strictEqual(bundle.account.email, CUST.email);
+    // Nothing from the broker's side is in it.
+    const flat = JSON.stringify(bundle);
+    assert.ok(!flat.includes(ADMIN.email), "another account's address must not be in an export");
+
+    // Deleting needs the word and the password, both.
+    assert.strictEqual((await post("/api/me/delete", { confirm: "yes", password: CUST.password }, custCookie)).status, 400);
+    assert.strictEqual((await post("/api/me/delete", { confirm: "DELETE", password: "wrong" }, custCookie)).status, 401);
   });
 
   await test("a customer cannot approve or delete accounts", async () => {

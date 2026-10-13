@@ -36,6 +36,14 @@ const SIGNED_IN = new Set([
   "/api/logout",
   "/api/me/password",        // change my own password
 
+  // What this account can learn and decide about itself: where it is signed in,
+  // what it has done, a copy of its own data, and the right to destroy it.
+  // Deliberately available to customers -- these are not admin privileges, they
+  // are the controls a person has over their own data.
+  "/api/me/security",
+  "/api/me/export",
+  "/api/me/delete",
+
   // Their own WhatsApp: link it, see whether it is up, unlink it.
   "/api/wa/status",
   "/api/wa/start",
@@ -51,6 +59,7 @@ const SIGNED_IN = new Set([
   "/api/broadcast/send",
   "/api/broadcast/status",
   "/api/broadcast/recall",
+  "/api/broadcast/stop",
   "/api/broadcast/relay",
 ]);
 

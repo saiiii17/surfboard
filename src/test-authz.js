@@ -22,6 +22,7 @@ process.env.USERS_FILE = path.join(tmp, "users.json");
 
 const authz = require("./authz");
 const users = require("./users");
+const crypt = require("./crypt");
 
 const ADMIN = { id: "a1", email: "owner@example.com", role: "admin", status: "active" };
 const CUSTOMER = { id: "c1", email: "someone@example.com", role: "user", status: "active" };
@@ -170,14 +171,21 @@ const SHARED = authz.SIGNED_IN;
   console.log("\naccounts");
 
   await test("a password is never stored, only a slow hash of it", () => {
-    users.createUser({ email: "a@b.com", password: "longenough1", name: "A" });
-    const raw = fs.readFileSync(process.env.USERS_FILE, "utf8");
-    assert.ok(!raw.includes("longenough1"), "the password itself is in the file");
-    assert.match(raw, /scrypt\$/, "expected a scrypt hash");
+    users.createUser({ email: "a@b.com", password: "a long enough phrase", name: "A" });
+    const raw = fs.readFileSync(process.env.USERS_FILE);
+    // The file is encrypted at rest, so neither the password nor the address is
+    // readable in it at all.
+    assert.ok(crypt.looksEncrypted(raw), "the accounts file should be encrypted on disk");
+    assert.ok(!raw.toString("latin1").includes("a long enough phrase"), "the password itself is in the file");
+    assert.ok(!raw.toString("latin1").includes("a@b.com"), "the address is readable in the file");
+    // And inside, it is a scrypt hash rather than anything reversible.
+    const inside = crypt.decrypt(raw).toString("utf8");
+    assert.match(inside, /scrypt\$/, "expected a scrypt hash");
+    assert.ok(!inside.includes("a long enough phrase"), "the password is recoverable from the file");
   });
 
   await test("a new account cannot sign in until it is approved", () => {
-    const r = users.authenticate("a@b.com", "longenough1");
+    const r = users.authenticate("a@b.com", "a long enough phrase");
     assert.strictEqual(r.ok, false);
     assert.match(r.reason, /waiting to be approved/);
   });
@@ -185,7 +193,7 @@ const SHARED = authz.SIGNED_IN;
   await test("once approved, the right password works and a wrong one does not", () => {
     const u = users.findByEmail("a@b.com");
     users.setStatus(u.id, "active");
-    assert.strictEqual(users.authenticate("a@b.com", "longenough1").ok, true);
+    assert.strictEqual(users.authenticate("a@b.com", "a long enough phrase").ok, true);
     assert.strictEqual(users.authenticate("a@b.com", "wrongwrong").ok, false);
   });
 
@@ -198,19 +206,23 @@ const SHARED = authz.SIGNED_IN;
   await test("a suspended account is refused with its own reason", () => {
     const u = users.findByEmail("a@b.com");
     users.setStatus(u.id, "suspended");
-    assert.match(users.authenticate("a@b.com", "longenough1").reason, /suspended/);
+    assert.match(users.authenticate("a@b.com", "a long enough phrase").reason, /suspended/);
     users.setStatus(u.id, "active");
   });
 
   await test("two accounts cannot share an email, whatever the capitals", () => {
-    assert.throws(() => users.createUser({ email: "A@B.com", password: "longenough1" }), /already an account/);
+    assert.throws(() => users.createUser({ email: "A@B.com", password: "a long enough phrase" }), /already an account/);
   });
 
+  // The floor is twelve characters, following NIST SP 800-63B: length, and a
+  // check against the passwords attackers try first, rather than a capital and
+  // a digit -- which push people towards Passw0rd! and ban the long phrase that
+  // is actually strong.
   await test("a short password is refused", () =>
-    assert.throws(() => users.createUser({ email: "c@d.com", password: "short" }), /at least 8/));
+    assert.throws(() => users.createUser({ email: "c@d.com", password: "short" }), /at least 12/));
 
   await test("the admin account cannot be suspended or deleted", () => {
-    const admin = users.createUser({ email: "boss@x.com", password: "longenough1", role: "admin", status: "active" });
+    const admin = users.createUser({ email: "boss@x.com", password: "a long enough phrase", role: "admin", status: "active" });
     assert.throws(() => users.setStatus(admin.id, "suspended"), /cannot be suspended/);
     assert.throws(() => users.remove(admin.id), /cannot be deleted/);
   });

@@ -12,6 +12,12 @@ const auth = require("./auth");
 const authz = require("./authz");
 const users = require("./users");
 const workers = require("./workers");
+const sessions = require("./sessions");
+const secrets = require("./secrets");
+const audit = require("./audit");
+const guard = require("./httpguard");
+const crypt = require("./crypt");
+const retention = require("./retention");
 
 // Secrets mid-enrolment: held in memory only, so a 2FA setup that is abandoned
 // leaves nothing behind.
@@ -28,27 +34,120 @@ function getWhatsapp() {
   return whatsapp;
 }
 
-function json(res, status, body) {
+// Every JSON reply carries the security headers and "no-store". An API response
+// here can contain somebody's chat list; it must not sit in a shared cache or
+// come back out of the history stack after a sign-out.
+function json(res, status, body, extra = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
-    "Content-Type": "application/json",
+    ...guard.headers(res.req || { headers: {}, socket: {} }, { kind: "api" }),
+    // Says "your session is fine" on every reply made to a signed-in request.
+    // The page uses it to tell two very different 401s apart: the session has
+    // expired, and the password you just typed into a confirmation box was
+    // wrong. Without it, mistyping your current password while changing it
+    // signed you out -- which looked exactly like the attack it was protecting
+    // against, and lost whatever you were in the middle of.
+    ...(res.sessionAlive ? { "X-Session": "alive" } : {}),
+    "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
+    ...extra,
   });
   res.end(payload);
 }
 
+// An HTML page, with a fresh nonce stamped onto its own scripts so the content
+// policy can refuse every other script on the page. See httpguard.js.
+function html(req, res, file, status = 200) {
+  const n = guard.nonce();
+  let body;
+  try { body = fs.readFileSync(file, "utf8"); }
+  catch { res.writeHead(404, guard.headers(req, { kind: "api" })).end("Not found"); return; }
+  const out = guard.withNonce(body, n);
+  res.writeHead(status, {
+    ...guard.headers(req, { kind: "html", nonce: n }),
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": Buffer.byteLength(out),
+  });
+  res.end(out);
+}
+
+// Request bodies are capped. Without this, one request claiming to be a
+// gigabyte of JSON is enough to take the process down on a small container.
+const BODY_MAX = Number(process.env.BODY_MAX_BYTES || 8 * 1024 * 1024);
+
 function readBody(req) {
   return new Promise((resolve) => {
     let data = "";
-    req.on("data", (c) => (data += c)); // exports can be several MB
-    req.on("end", () => {
-      try {
-        resolve(JSON.parse(data || "{}"));
-      } catch {
-        resolve({});
-      }
+    let size = 0;
+    let stopped = false;
+    req.on("data", (c) => {                      // exports can be several MB
+      if (stopped) return;
+      size += c.length;
+      if (size > BODY_MAX) { stopped = true; data = ""; try { req.destroy(); } catch { /* done */ } return; }
+      data += c;
     });
+    req.on("end", () => {
+      try { resolve(JSON.parse(data || "{}")); } catch { resolve({}); }
+    });
+    req.on("error", () => resolve({}));
   });
+}
+
+// ---- data in, data out -------------------------------------------------------
+//
+// Two operations that only exist because somebody is entitled to them: take
+// everything you hold about me, and destroy everything you hold about me. They
+// are easy to honour here because each account's data is in one place -- the
+// same isolation that keeps customers apart also means "everything about this
+// account" is a directory and a record.
+
+// One JSON document. The account, where it is signed in, what it has done, and
+// the broadcast lists it built -- which, being clients' names and numbers, is
+// the part that actually matters to whoever asks for it.
+async function buildExport(who) {
+  const out = {
+    exportedAt: new Date().toISOString(),
+    note: "Everything Surfboard holds for this account. Phone numbers appear as they were saved.",
+    account: users.publicView(users.findById(who.id)) || { email: who.email },
+    broadcastLists: [],
+    whatsapp: { linked: false },
+  };
+
+  // The admin's own lists live in this process; a customer's live in theirs.
+  try {
+    if (who.role === "admin") {
+      out.broadcastLists = live.loadLists();
+      out.whatsapp = { linked: live.snapshot().status === "ready" };
+    } else {
+      const dir = workers.dirFor(who.id);
+      const lists = crypt.readJson(path.join(dir, "broadcast-lists.json"), null);
+      if (lists) out.broadcastLists = lists;
+      out.whatsapp = { linked: fs.existsSync(path.join(dir, "linked.flag")) };
+    }
+  } catch (e) {
+    out.broadcastLists = [];
+    out.note += ` (broadcast lists could not be read: ${(e && e.message) || e})`;
+  }
+  return out;
+}
+
+// Everything, for good. The worker is stopped first: a running process holding
+// the directory open would otherwise write its state back out after the delete.
+async function eraseAccount(who) {
+  const done = { worker: false, files: false, account: false };
+  try { await workers.stop(who.id); done.worker = true; } catch { /* not running */ }
+  try {
+    const dir = workers.dirFor(who.id);
+    // The WhatsApp browser profile, the lists, the uploads, the linked flag --
+    // the whole directory, which is all of it by design.
+    fs.rmSync(dir, { recursive: true, force: true });
+    done.files = true;
+  } catch { /* nothing there, or already gone */ }
+  // Not swallowed: a removal that fails after the files have gone leaves an
+  // account that can sign in to nothing, and the caller has to know.
+  try { users.remove(who.id); done.account = true; }
+  catch (e) { done.account = false; done.accountError = String((e && e.message) || e); }
+  return done;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -60,7 +159,19 @@ const server = http.createServer(async (req, res) => {
   // authz.js decides, from the path alone, before any handler runs.
   if (url.pathname === "/healthz") return json(res, 200, { ok: true });
 
-  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  const ip = auth.ipOf(req);
+
+  // Nothing that changes state is accepted from another site. SameSite=Lax on
+  // the session cookie already blocks most cross-site writes; this closes the
+  // rest, and it runs before the route table so a new POST route cannot forget
+  // it. See httpguard.js for why a request with no Origin at all is allowed.
+  {
+    const origin = guard.sameOrigin(req);
+    if (!origin.ok) {
+      audit.record("authz.refused", { ip, detail: { path: url.pathname, reason: "cross-site " + origin.why, saw: origin.saw } });
+      return json(res, 403, { error: "That request did not come from this site" });
+    }
+  }
 
   for (const [route, file] of [["/login", "login.html"], ["/register", "register.html"],
     ["/tutorial", "tutorial.html"], ["/pricing", "pricing.html"], ["/privacy", "privacy.html"],
@@ -69,14 +180,20 @@ const server = http.createServer(async (req, res) => {
     if (route === "/login" && !auth.enabled()) { res.writeHead(302, { Location: "/" }).end(); return; }
     const full = path.join(PUBLIC_DIR, file);
     if (!fs.existsSync(full)) break;
-    res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
-    fs.createReadStream(full).pipe(res);
-    return;
+    return html(req, res, full);
   }
 
   if (url.pathname === "/api/login" && req.method === "POST") {
     if (!auth.allowAttempt(ip)) return json(res, 429, { error: "Too many attempts — wait a minute" });
     const { email, password } = await readBody(req);
+    // Locked by account, not by address. The address comes from a header the
+    // client supplies, so an attacker varies it; the account being guessed at
+    // is the thing that cannot be varied.
+    const held = auth.lockedFor(email);
+    if (held) {
+      audit.record("signin.locked", { ip, detail: { account: audit.maskEmail(email), forSeconds: held } });
+      return json(res, 429, { error: `Too many attempts on this account — try again in ${auth.waitText(held)}` });
+    }
     // The deployed site predates accounts: its sign-in page sends a password and
     // no address. That keeps working -- the password alone signs the admin in --
     // so a deploy does not lock the owner out of his own dashboard.
@@ -90,16 +207,26 @@ const server = http.createServer(async (req, res) => {
         return admin ? { ok: true, user: admin } : { ok: false, reason: "No admin account on this server" };
       })()
       : users.authenticate(email, password);
-    if (!r.ok) return json(res, 401, { error: r.reason });
+    if (!r.ok) {
+      const lockedNow = auth.noteFailure(email);
+      const known = Boolean(users.findByEmail(email));
+      audit.record(known ? "signin.failed" : "signin.unknown", {
+        ip, detail: { account: audit.maskEmail(email), reason: r.reason, lockedForSeconds: lockedNow || 0 },
+      });
+      // The message does not change when an account is locked out by this
+      // attempt: saying so would confirm the address exists.
+      return json(res, 401, { error: r.reason });
+    }
+    auth.clearFailures(email);
     // The admin's password alone is not enough once 2FA is on: it buys a short
     // ticket that only a current code can redeem.
     if (users.needsTotp(r.user)) {
       return json(res, 200, { need2fa: true, ticket: auth.makeTicket(r.user) });
     }
     users.touchLogin(r.user.id);
-    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": auth.sessionCookie(req, r.user) });
-    res.end(JSON.stringify({ ok: true, role: r.user.role }));
-    return;
+    const started = auth.sessionCookie(req, r.user);
+    audit.record("signin.ok", { actor: r.user, ip, detail: { twoFactor: false, device: sessions.describeDevice(req.headers["user-agent"]) } });
+    return json(res, 200, { ok: true, role: r.user.role }, { "Set-Cookie": started.header });
   }
 
   if (url.pathname === "/api/login/2fa" && req.method === "POST") {
@@ -110,12 +237,15 @@ const server = http.createServer(async (req, res) => {
     if (!uid) return json(res, 401, { error: "That took too long — sign in again" });
     const u = users.findById(uid);
     if (!u || !users.verifyTotp(users.totpSecretOf(uid), code)) {
+      const lockedNow = auth.noteFailure(u ? u.email : uid);
+      audit.record("signin.2fa.failed", { actor: u ? users.publicView(u) : null, ip, detail: { lockedForSeconds: lockedNow || 0 } });
       return json(res, 401, { error: "That code is not right" });
     }
+    auth.clearFailures(u.email);
     users.touchLogin(u.id);
-    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": auth.sessionCookie(req, u) });
-    res.end(JSON.stringify({ ok: true, role: u.role }));
-    return;
+    const started = auth.sessionCookie(req, u);
+    audit.record("signin.ok", { actor: users.publicView(u), ip, detail: { twoFactor: true, device: sessions.describeDevice(req.headers["user-agent"]) } });
+    return json(res, 200, { ok: true, role: u.role }, { "Set-Cookie": started.header });
   }
 
   // Anyone may ask for an account; nobody gets in until the owner approves it.
@@ -132,7 +262,8 @@ const server = http.createServer(async (req, res) => {
     // URL should not be left on.
     const open = process.env.OPEN_SIGNUP === "1";
     try {
-      users.createUser({ email, password, name, role: "user", status: open ? "active" : "pending" });
+      const made = users.createUser({ email, password, name, role: "user", status: open ? "active" : "pending" });
+      audit.record("account.registered", { actor: made, ip, detail: { autoApproved: open } });
       return json(res, 200, { ok: true, pending: !open });
     } catch (e) {
       return json(res, 400, { error: e.message });
@@ -140,7 +271,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/logout") {
-    res.writeHead(302, { Location: auth.enabled() ? "/login" : "/", "Set-Cookie": auth.clearCookie() }).end();
+    // Ended on the server, not just forgotten by the browser. A cookie that is
+    // merely cleared is still a working credential to anyone who kept a copy.
+    const sid = auth.readCookie(req);
+    if (sid) {
+      const me = auth.whoami(req);
+      sessions.destroy(sid);
+      audit.record("signout", { actor: me, ip });
+    }
+    res.writeHead(302, {
+      ...guard.headers(req, { kind: "api" }),
+      Location: auth.enabled() ? "/login" : "/",
+      "Set-Cookie": auth.clearCookie(req),
+      // Asks the browser to drop what it cached for this origin as well.
+      "Clear-Site-Data": '"cache", "cookies", "storage"',
+    }).end();
     return;
   }
 
@@ -164,11 +309,16 @@ const server = http.createServer(async (req, res) => {
     }
     // Forbidden: a customer reaching for something that is not theirs. Nothing
     // about it is described, and it is noted.
-    console.warn(`  [authz] ${who ? who.email : "?"} was refused ${url.pathname}`);
+    console.warn(`  [authz] ${who ? audit.maskEmail(who.email) : "?"} was refused ${url.pathname}`);
+    audit.record("authz.refused", { actor: who, ip, detail: { path: url.pathname } });
     if (api) return json(res, 403, { error: "Not available on this account" });
     res.writeHead(302, { Location: "/" }).end();
     return;
   }
+  // Every reply from here on is being made to a request that got past the gate,
+  // so if there is an account behind it, the session is alive. See json().
+  res.sessionAlive = Boolean(who);
+
   // A public path passes the gate with nobody signed in, so this must tolerate
   // a null account rather than assume one.
   const isAdmin = Boolean(who && who.role === "admin");
@@ -211,28 +361,121 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/api/users/status" && req.method === "POST") {
     const { id, status } = await readBody(req);
-    try { return json(res, 200, { user: users.setStatus(id, status) }); }
-    catch (e) { return json(res, 400, { error: e.message }); }
+    try {
+      const target = users.setStatus(id, status);
+      audit.record(status === "active" ? "account.approved" : "account.suspended",
+        { actor: who, ip, detail: { account: audit.maskEmail(target.email), status } });
+      // Suspending somebody must take their open sessions with it, or they keep
+      // working until their cookie happens to run out.
+      if (status !== "active") sessions.destroyAllFor(id);
+      return json(res, 200, { user: target });
+    } catch (e) { return json(res, 400, { error: e.message }); }
   }
 
   if (url.pathname === "/api/users/delete" && req.method === "POST") {
     const { id } = await readBody(req);
-    try { users.remove(id); return json(res, 200, { ok: true }); }
-    catch (e) { return json(res, 400, { error: e.message }); }
+    const target = users.findById(id);
+    if (!target) return json(res, 400, { error: "No such account" });
+    // Checked here and not only inside users.remove(). eraseAccount wipes the
+    // files first and tolerates a removal that fails, so without this the
+    // admin's own data directory would be destroyed and the account would
+    // survive -- the worst of both.
+    if (target.role === "admin") return json(res, 400, { error: "The admin account cannot be deleted" });
+    try {
+      // The same erase the customer can run on themselves: the account record
+      // and every file that belongs to it, not just the row in the list.
+      const done = await eraseAccount(users.publicView(target));
+      audit.record("account.deleted", { actor: who, ip, detail: { account: audit.maskEmail(target.email), ...done, bySelf: false } });
+      return json(res, 200, { ok: true, ...done });
+    } catch (e) { return json(res, 400, { error: e.message }); }
+  }
+
+  // ---- what this account can see about itself ------------------------------
+  // Everything on this screen is about the person asking. None of it reads
+  // another account, and none of it needs to be admin-only -- a customer being
+  // able to check where they are signed in and take their data out is the
+  // point, not a concession.
+  if (url.pathname === "/api/me/security") {
+    return json(res, 200, {
+      account: {
+        email: who.email, name: who.name, role: who.role,
+        twoFactor: Boolean(who.twoFactor),
+        createdAt: who.createdAt, lastLoginAt: who.lastLoginAt,
+        passwordChangedAt: who.passwordChangedAt || "",
+      },
+      // Said rather than implied: which encryption mode this deployment is in.
+      protection: {
+        ...secrets.mode(),
+        sessionIdleHours: Math.round(sessions.IDLE_MS / 3600e3),
+        sessionMaxDays: Math.round(sessions.ABSOLUTE_MS / 864e5),
+        passwordMinimum: users.MIN_PASSWORD,
+      },
+      retention: retention.WINDOWS,
+    });
+  }
+
+  // Everything held about this account, as one file. A right somebody has, and
+  // cheap to honour when you know where your own data is.
+  if (url.pathname === "/api/me/export") {
+    const bundle = await buildExport(who);
+    const name = `surfboard-export-${new Date().toISOString().slice(0, 10)}.json`;
+    audit.record("data.exported", { actor: who, ip, detail: { bytes: Buffer.byteLength(JSON.stringify(bundle)) } });
+    return json(res, 200, bundle, {
+      "Content-Disposition": `attachment; filename="${name}"`,
+    });
+  }
+
+  // And the other side of it: take it all away. Typed confirmation, because
+  // this is not reversible and a misclick must not be enough.
+  if (url.pathname === "/api/me/delete" && req.method === "POST") {
+    const { confirm, password } = await readBody(req);
+    if (String(confirm || "").trim().toUpperCase() !== "DELETE") {
+      return json(res, 400, { error: 'Type DELETE to confirm' });
+    }
+    // The admin's account is the one that approves everybody else; deleting it
+    // would leave the deployment with no owner.
+    if (who.role === "admin") {
+      return json(res, 400, { error: "The admin account cannot be deleted from here" });
+    }
+    if (!users.authenticate(who.email, password).ok) {
+      return json(res, 401, { error: "That password is not right" });
+    }
+    const done = await eraseAccount(who);
+    audit.record("account.deleted", { actor: who, ip, detail: { ...done, bySelf: true } });
+    sessions.destroyAllFor(who.id);
+    res.writeHead(200, {
+      ...guard.headers(req, { kind: "api" }),
+      "Content-Type": "application/json",
+      "Set-Cookie": auth.clearCookie(req),
+      "Clear-Site-Data": '"cache", "cookies", "storage"',
+    });
+    res.end(JSON.stringify({ ok: true, ...done }));
+    return;
   }
 
   if (url.pathname === "/api/me/password" && req.method === "POST") {
     const { current, next } = await readBody(req);
     const check = users.authenticate(who.email, current);
     if (!check.ok) return json(res, 401, { error: "Your current password is not right" });
-    try { users.setPassword(who.id, next); return json(res, 200, { ok: true }); }
-    catch (e) { return json(res, 400, { error: e.message }); }
+    try {
+      users.setPassword(who.id, next);
+      // The usual reason to change a password is that somebody might have it,
+      // so every other session for this account ends here. The one asking
+      // stays, or the act of securing the account would log you out of it.
+      const ended = sessions.destroyAllFor(who.id, { except: who.sid || "" });
+      audit.record("password.changed", { actor: who, ip, detail: { otherSessionsEnded: ended } });
+      return json(res, 200, { ok: true, otherSessionsEnded: ended });
+    } catch (e) { return json(res, 400, { error: e.message }); }
   }
 
   // ---- the admin's second factor ------------------------------------------
   if (url.pathname === "/api/admin/2fa" && req.method === "POST") {
     const { off } = await readBody(req);
-    if (off) { users.disableTotp(who.id); return json(res, 200, { ok: true, twoFactor: false }); }
+    if (off) {
+      users.disableTotp(who.id);
+      audit.record("2fa.disabled", { actor: who, ip });
+      return json(res, 200, { ok: true, twoFactor: false });
+    }
     // Handed over once, while enrolling, and never readable again afterwards.
     const secret = users.newTotpSecret();
     pendingTotp.set(who.id, { secret, at: Date.now() });
@@ -246,7 +489,11 @@ const server = http.createServer(async (req, res) => {
     if (!users.verifyTotp(p.secret, code)) return json(res, 400, { error: "That code is not right — check the app and try again" });
     users.enableTotp(who.id, p.secret);
     pendingTotp.delete(who.id);
-    return json(res, 200, { ok: true, twoFactor: true });
+    audit.record("2fa.enabled", { actor: who, ip });
+    // Turning on a second factor is also a moment to clear anything already
+    // signed in without one.
+    const ended = sessions.destroyAllFor(who.id, { except: who.sid || "" });
+    return json(res, 200, { ok: true, twoFactor: true, otherSessionsEnded: ended });
   }
 
   if (url.pathname === "/api/dates") {
@@ -387,6 +634,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/wa/start" && req.method === "POST") {
+    audit.record("wa.linked", { actor: who, ip, detail: { resume: url.searchParams.get("resume") === "1" } });
     // Connect = always a fresh QR. Pass ?resume=1 to reuse a stored login.
     // ?phone=<digits with country code> links with a code instead of a QR.
     const phone = url.searchParams.get("phone");
@@ -424,6 +672,14 @@ const server = http.createServer(async (req, res) => {
       }
       // Opening the chat makes WhatsApp load and DECRYPT its messages into
       // Collections.Msg; without it only encrypted raw rows are available.
+      if (url.searchParams.get("addressbook") === "1") {
+        return json(res, 200, await live.probeAddressBook(Number(url.searchParams.get("limit") || 12)));
+      }
+      if (url.searchParams.get("names") === "1") {
+        return json(res, 200, { chats: await live.probeNames(
+          Number(url.searchParams.get("limit") || 12),
+          { onlyNumbers: url.searchParams.get("stuck") === "1" }) });
+      }
       if (url.searchParams.get("dry")) return json(res, 200, await live.dryRunSend(url.searchParams.get("dry")));
       if (url.searchParams.get("trace")) return json(res, 200, await live.traceSend(url.searchParams.get("trace")));
       if (url.searchParams.get("sendable")) return json(res, 200, await live.checkSendable(url.searchParams.get("sendable")));
@@ -502,6 +758,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/wa/logout" && req.method === "POST") {
+    audit.record("wa.unlinked", { actor: who, ip, detail: { wipe: url.searchParams.get("wipe") === "1" } });
     // Unlink wipes the stored credentials so the next connect is a clean link.
     // Unlink = disconnect, forget credentials, and delete captured messages.
     await live.logout({ unlink: true, wipe: true, clearData: true });
@@ -528,6 +785,10 @@ const server = http.createServer(async (req, res) => {
       personalised: live.hasTokens(text),
       samples: chats.slice(0, 3).map((c) => ({ name: c.name, text: live.personalise(text, c) })),
       more: Math.max(0, chats.length - 3),
+      // "You sent this exact message to this list 4 minutes ago." A slow send
+      // looks like a failed one, and the obvious response is to press Send
+      // again -- so the confirmation says so rather than letting it happen.
+      alreadySent: live.recentlySent(text, listId || ""),
     });
   }
   if (url.pathname === "/api/broadcast/lists") {
@@ -560,9 +821,19 @@ const server = http.createServer(async (req, res) => {
       return json(res, 400, { error: e.message });
     }
   }
+  // Stop a send that is part way through. The chat being sent to right now
+  // finishes; nothing after it goes.
+  if (url.pathname === "/api/broadcast/stop" && req.method === "POST") {
+    const out = live.stopBroadcast();
+    if (out.ok) audit.record("broadcast.failed", { actor: who, ip, detail: { reason: "stopped by hand", notSent: out.remaining } });
+    return json(res, out.ok ? 200 : 400, out.ok ? out : { error: out.reason });
+  }
+
   if (url.pathname === "/api/broadcast/recall" && req.method === "POST") {
     try {
-      return json(res, 200, await live.recallBroadcast({}));
+      const out = await live.recallBroadcast({});
+      audit.record("broadcast.recalled", { actor: who, ip, detail: { recalled: (out && out.recalled) || 0, failed: (out && out.failed) || 0 } });
+      return json(res, 200, out);
     } catch (e) {
       return json(res, 400, { error: e.message });
     }
@@ -570,9 +841,21 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/api/broadcast/send" && req.method === "POST") {
     const { text, dryRun, listId, mediaId, mediaIds } = await readBody(req);
     try {
-      return json(res, 200, await live.broadcast(text, { dryRun: Boolean(dryRun), listId: listId || "",
-        mediaId: mediaId || "", mediaIds: Array.isArray(mediaIds) ? mediaIds : [] }));
+      const out = await live.broadcast(text, { dryRun: Boolean(dryRun), listId: listId || "",
+        mediaId: mediaId || "", mediaIds: Array.isArray(mediaIds) ? mediaIds : [] });
+      // Counts and lengths, never the message. An audit trail that quotes what
+      // was sent is a second copy of the thing it is supposed to be protecting.
+      if (!dryRun) {
+        audit.record("broadcast.sent", { actor: who, ip, detail: {
+          listId: listId || "(default)", recipients: (out && out.results ? out.results.length : 0),
+          sent: (out && out.sent) || 0, failed: (out && out.failed) || 0,
+          attachments: (Array.isArray(mediaIds) ? mediaIds.length : 0) + (mediaId ? 1 : 0),
+          characters: String(text || "").length,
+        } });
+      }
+      return json(res, 200, out);
     } catch (e) {
+      if (!dryRun) audit.record("broadcast.failed", { actor: who, ip, detail: { reason: e.message } });
       return json(res, 400, { error: e.message });
     }
   }
@@ -609,18 +892,23 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404).end("Not found");
     return;
   }
-  const types = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript",
-    ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json" };
-  // No cache headers at all meant browsers applied heuristic caching to the
-  // dashboard: after a code change the page kept serving the old markup and
-  // script, so fixes looked like they had not landed and old bugs looked like
-  // they had come back. The whole UI is one small file served locally -- there
-  // is nothing to gain by caching it and a great deal to lose.
+  // The dashboard goes through html() so its scripts get the nonce the content
+  // policy demands. Without that the policy would block the whole page.
+  if (path.extname(full) === ".html") return html(req, res, full);
+
+  const types = { ".css": "text/css", ".js": "text/javascript",
+    ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json",
+    ".ico": "image/x-icon", ".woff2": "font/woff2", ".json": "application/json" };
+  const ext = path.extname(full);
+  // Icons and the manifest may be cached; anything else is served fresh. No
+  // cache headers at all meant browsers applied heuristic caching to the
+  // dashboard: after a code change the page kept serving the old script, so
+  // fixes looked like they had not landed and old bugs looked like they had
+  // come back.
+  const cacheable = [".png", ".svg", ".ico", ".woff2", ".webmanifest"].includes(ext);
   res.writeHead(200, {
-    "Content-Type": types[path.extname(full)] || "text/plain",
-    "Cache-Control": "no-store, must-revalidate",
-    Pragma: "no-cache",
-    Expires: "0",
+    ...guard.headers(req, { kind: cacheable ? "asset" : "api" }),
+    "Content-Type": types[ext] || "text/plain; charset=utf-8",
   });
   fs.createReadStream(full).pipe(res);
 });
@@ -676,7 +964,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 // for it, even before the browser is started again.
 // A chromium profile on disk is not a login -- showing a QR creates one. Only
 // a session that actually authenticated leaves this marker behind.
-if (fs.existsSync(path.join(__dirname, "..", "data", "linked.flag"))) process.env.WA_LINKED = "1";
+if (fs.existsSync(process.env.LINKED_FLAG || path.join(secrets.DATA_DIR, "linked.flag"))) process.env.WA_LINKED = "1";
 
 // Re-apply the saved group selection so captured messages are found after a
 // restart, without needing the WhatsApp tab to be opened first.
@@ -708,6 +996,45 @@ try {
   /* non-fatal */
 }
 
+// Before anything opens a port: can this process read its own accounts?
+//
+// If DATA_KEY has changed, or the volume holding the generated key was replaced,
+// the accounts file is encrypted under a key this process does not have. The
+// server used to come up anyway -- "sign-in: ON", a login page, and every
+// attempt failing with a decryption error -- which is the worst of both: it
+// looks alive, nobody can get in, and the bootstrap has already decided there
+// is no admin. Refusing to start says what is wrong once, in words that name
+// the fix, and leaves the data untouched for somebody to put the key back.
+//
+// A fast local file read, so this costs nothing against a health check.
+{
+  let unreadable = null;
+  try { users.list(); } catch (e) { unreadable = (e && e.message) || String(e); }
+  if (unreadable && /will not decrypt/.test(unreadable)) {
+    console.log("");
+    console.log("  ╔══════════════════════════════════════════════════════════════════════════╗");
+    console.log("  ║  REFUSING TO START — THE ACCOUNTS FILE CANNOT BE DECRYPTED                ║");
+    console.log("  ╚══════════════════════════════════════════════════════════════════════════╝");
+    console.log(`  ${unreadable}`);
+    console.log("");
+    console.log("  This is almost always one of two things:");
+    console.log("");
+    console.log("    DATA_KEY was changed, or was set for the first time on data that was");
+    console.log("    already encrypted under a generated key. Put the previous key back.");
+    console.log("");
+    console.log("    The volume holding the generated key was replaced, so the key that");
+    console.log(`    encrypted this data is gone. Look for a copy of ${secrets.KEY_DIR}.`);
+    console.log("");
+    console.log("  Nothing has been changed or overwritten. The data is still there and is");
+    console.log("  readable the moment the right key is back.");
+    console.log("");
+    console.log("  Starting over instead, and losing every account: move the file aside");
+    console.log(`  (${users.USERS_FILE}) and start again. That cannot be undone.`);
+    console.log("");
+    process.exit(1);
+  }
+}
+
 server.listen(PORT, "0.0.0.0", () => {
   const dates = datesAvailable();
   console.log(`\n  C5 account monitor  →  http://localhost:${PORT}`);
@@ -722,12 +1049,21 @@ server.listen(PORT, "0.0.0.0", () => {
     const vol = process.env.DATA_VOLUME_PATH || "/app/data";
     const inContainer = fs.existsSync("/.dockerenv") || Boolean(process.env.RAILWAY_ENVIRONMENT) || Boolean(process.env.RENDER);
     if (inContainer && fs.existsSync(vol)) {
-      const wrong = Object.entries({
+      const paths = {
         WWEBJS_PATH: process.env.WWEBJS_PATH || path.join(__dirname, "..", ".wwebjs_auth"),
-        USERS_FILE: process.env.USERS_FILE || path.join(__dirname, "..", "data", "users.json"),
-        USERS_DATA_DIR: process.env.USERS_DATA_DIR || path.join(__dirname, "..", "data", "customers"),
-        LIVE_STORE_DIR: process.env.LIVE_STORE_DIR || path.join(__dirname, "..", "data", "live"),
-      }).filter(([, v]) => !path.resolve(v).startsWith(path.resolve(vol)));
+        USERS_FILE: users.USERS_FILE,
+        USERS_DATA_DIR: workers.USERS_DATA,
+        LIVE_STORE_DIR: process.env.LIVE_STORE_DIR || path.join(secrets.DATA_DIR, "live"),
+        SESSIONS_FILE: sessions.FILE,
+        AUDIT_DIR: audit.DIR,
+      };
+      // Only when the key is actually kept in a file. With DATA_KEY set in the
+      // environment there is nothing on disk to lose.
+      const keyOnDisk = secrets.mode().dataKeySource === "file";
+      if (keyOnDisk) paths.KEY_DIR = secrets.KEY_DIR;
+
+      const wrong = Object.entries(paths)
+        .filter(([, v]) => !path.resolve(v).startsWith(path.resolve(vol)));
       if (wrong.length) {
         console.log("");
         console.log(`  ⚠  these are NOT on the persistent volume (${vol}) and will be lost on the next deploy:`);
@@ -735,8 +1071,49 @@ server.listen(PORT, "0.0.0.0", () => {
         console.log("     Set them to paths under the volume. A lost WWEBJS_PATH means re-scanning the QR every deploy.");
         console.log("");
       }
+
+      // Its own warning, in its own words, because this one is not an
+      // inconvenience. The encryption key is generated on first boot and kept
+      // in a file; if that file is on the container's own filesystem rather
+      // than the volume, the next deploy makes a fresh one -- and everything
+      // written under the old key becomes permanently unreadable. Not "sign in
+      // again": gone. Setting DATA_KEY in the environment removes the problem
+      // entirely, which is why that is what this says to do.
+      if (keyOnDisk && !path.resolve(secrets.KEY_DIR).startsWith(path.resolve(vol))) {
+        console.log("  ╔══════════════════════════════════════════════════════════════════════════╗");
+        console.log("  ║  STOP — THE ENCRYPTION KEY IS NOT ON THE PERSISTENT VOLUME                ║");
+        console.log("  ║                                                                          ║");
+        console.log("  ║  Everything written from now on is encrypted with a key that this         ║");
+        console.log("  ║  deploy will throw away. After the next deploy it CANNOT BE RECOVERED:    ║");
+        console.log("  ║  accounts, broadcast lists and the audit log would all be unreadable.     ║");
+        console.log("  ║                                                                          ║");
+        console.log("  ║  Fix it now, before anyone uses this. Either set DATA_KEY in the          ║");
+        console.log("  ║  environment (best — the key then lives outside the disk it protects),    ║");
+        console.log("  ║  or point KEY_DIR at a folder under the volume.                           ║");
+        console.log("  ║                                                                          ║");
+        console.log("  ║    node -e \"console.log(require('crypto').randomBytes(32).toString('base64url'))\"");
+        console.log("  ╚══════════════════════════════════════════════════════════════════════════╝");
+        console.log("");
+      }
     }
   }
+
+  // What the protection actually is on this deployment, rather than what it is
+  // assumed to be. Both of these have silently been wrong before.
+  for (const line of secrets.describe()) console.log(`  ${line}`);
+
+  // Old data directories were written before any of this existed. Bringing them
+  // under encryption on the way up means nobody has to run a migration, and a
+  // file left in the clear is not left in the clear for months.
+  {
+    const legacy = [users.USERS_FILE];
+    const moved = legacy.filter((f) => { try { return crypt.encryptInPlace(f); } catch { return false; } });
+    if (moved.length) console.log(`  encrypted ${moved.length} file${moved.length === 1 ? "" : "s"} that were still in the clear`);
+  }
+
+  // Data nobody needs any more is removed on a schedule rather than kept
+  // forever by default. See retention.js for the windows.
+  retention.schedule();
 
   // The admin exists from the first boot, so the site is never up without an
   // owner who could approve accounts.
@@ -749,6 +1126,12 @@ server.listen(PORT, "0.0.0.0", () => {
       (waiting ? ` · ${waiting} waiting for approval` : ""));
     if (admin) {
       console.log(`  admin: ${admin.email}${admin.twoFactor ? " · 2FA on" : " · 2FA off (turn it on from the app)"}`);
+      if (users.adminPasswordIsWeak()) {
+        console.log(`  ⚠  the admin password from the environment is under ${users.MIN_PASSWORD} characters — change it in Security`);
+      }
+      if (process.env.OPEN_SIGNUP === "1") {
+        console.log("  ⚠  OPEN_SIGNUP=1 — anyone who registers is let straight in");
+      }
     } else if (!String(process.env.ADMIN_EMAIL || "").trim()) {
       console.log("  no ADMIN_EMAIL set — nobody can approve new accounts until one exists");
     }

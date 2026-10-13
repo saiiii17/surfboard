@@ -16,9 +16,15 @@ const fs = require("fs");
 const http = require("http");
 const path = require("path");
 
+// DATA_DIR is the one place all of this lives by default, so moving it moves
+// everything together. These used to default to ../data independently of it,
+// which meant setting DATA_DIR alone moved the encryption key and left the
+// data behind -- and the next boot could not read its own accounts.
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
+
 // Where customers' data lives. Deliberately a sibling of the broker's data
 // rather than inside it, so a wrong path cannot land in his.
-const USERS_DATA = process.env.USERS_DATA_DIR || path.join(__dirname, "..", "data", "customers");
+const USERS_DATA = process.env.USERS_DATA_DIR || path.join(DATA_DIR, "customers");
 
 // How long a worker may sit unused before it is closed. The login survives --
 // the worker shuts down without unlinking -- so coming back is a reconnect, not
@@ -65,8 +71,14 @@ function envFor(id, port, secret) {
     WATCH_FILE: path.join(dir, "watched-groups.json"),
     LINKED_FLAG: path.join(dir, "linked.flag"),
 
+    // DATA_KEY and KEY_DIR are inherited through process.env above, and have to
+    // be: the worker encrypts its own files and the parent reads them back for
+    // the customer's data export. The isolation here is about PATHS, not keys --
+    // the worker is handed paths to this customer's directories and no others,
+    // so sharing a key gives it nothing it could open.
+    //
     // A customer's worker has no business reading the broker's chats or
-    // spending his AI budget, so the keys are not passed down.
+    // spending his AI budget, so those keys are not passed down.
     ANTHROPIC_API_KEY: "",
     GROQ_API_KEY: "",
     C5_GROUP: "", C3_GROUP: "", CHAT_FILE: "", C3_CHAT_FILE: "",
@@ -80,7 +92,14 @@ function envFor(id, port, secret) {
   };
 }
 
+// A deployment where customers' own WhatsApp sessions are not wanted. Each
+// worker is a real Chromium costing about 1.2 GB, so a staging site, a test run
+// or a deployment that only exists for the broker's own monitor has no business
+// launching one per account. Refused clearly rather than started and left idle.
+const OFF = () => process.env.WORKERS_OFF === "1";
+
 function start(id) {
+  if (OFF()) return Promise.reject(new Error("customer WhatsApp sessions are turned off on this server"));
   const existing = workers.get(id);
   if (existing) return existing.ready;
 
