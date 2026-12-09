@@ -703,6 +703,13 @@ function start({ fresh = false, phone } = {}) {
       author: msg.author,
       id: msg.id && msg.id._serialized,
       kind: "new",
+      // What kind of message it is, so the broadcast group can forward a
+      // photo or a document rather than only its caption.
+      type: msg.type || "",
+      mimetype: (msg._data && msg._data.mimetype) || "",
+      size: Number((msg._data && msg._data.size) || 0),
+      hdOf: (msg._data && msg._data.associationType === "HD_IMAGE_DUAL_UPLOAD" &&
+        msg._data.parentMsgKey && msg._data.parentMsgKey.id) || "",
       via: "library",
     });
   });
@@ -788,10 +795,28 @@ function start({ fresh = false, phone } = {}) {
           try {
             const id = m.id || {};
             const ser = (w) => (w && (w._serialized || String(w))) || "";
+            // On a photo, video or file WhatsApp keeps a base64 thumbnail in
+            // body; the words are in caption. whatsapp-web.js reads it the
+            // same way.
+            const isMedia = ["image", "video", "document", "audio", "ptt", "ptv", "sticker"].includes(m.type);
+            // Kept by id for a short while, so the broadcast group can fetch the
+            // file from this exact message rather than looking it up again --
+            // a lookup that can miss while WhatsApp is still syncing.
+            if (isMedia && id.fromMe) {
+              const keep = window.__acmMedia || (window.__acmMedia = new Map());
+              keep.set(ser(id), m);
+              if (keep.size > 60) keep.delete(keep.keys().next().value);
+            }
             window.__acmOnMsg({
               chatId: ser(id.remote),
               fromMe: Boolean(id.fromMe),
-              body: m.body || m.caption || "",
+              body: isMedia ? (m.caption || "") : (m.body || m.caption || ""),
+              type: m.type || "",
+              mimetype: m.mimetype || "",
+              size: Number(m.size || 0),
+              // An HD photo arrives twice: the ordinary copy, then the HD one
+              // pointing back at it. This is the short id of the one it upgrades.
+              hdOf: (m.associationType === "HD_IMAGE_DUAL_UPLOAD" && m.parentMsgKey && m.parentMsgKey.id) || "",
               timestamp: m.t,
               notifyName: m.notifyName || "",
               author: ser(m.author),
@@ -2218,7 +2243,7 @@ async function listChats() {
 //     can deliver a backlog, and last night's message must not go out now
 const RELAY_FILE = process.env.RELAY_FILE || path.join(DATA_DIR, "broadcast-relay.json");
 const RELAY_MAX_AGE_S = Number(process.env.RELAY_MAX_AGE_S || 600);
-const RELAY_REPLY = /^(✅|⚠️|⏳) Broadcast/;
+const RELAY_REPLY = /^(✅|⚠️|⏳|⏹) Broadcast/;
 
 function loadRelay() {
   try {
@@ -2260,42 +2285,271 @@ async function replyInRelay(text, { dryRun = false } = {}) {
   catch (e) { console.error("  [wa] could not reply in the broadcast group:", (e && e.message) || e); }
 }
 
+// A queued job is { text, mediaIds, opts }.
 const bcQueue = [];
 function runNextQueued() {
   const next = bcQueue.shift();
-  if (next) startGroupBroadcast(next.text, next.opts);
+  if (next) startGroupBroadcast(next);
 }
 
-async function startGroupBroadcast(text, opts = {}) {
+async function startGroupBroadcast({ text = "", mediaIds = [], opts = {} } = {}) {
+  // Something else started in the moment between the last broadcast ending and
+  // this one being picked up (the "sent" reply is awaited in between). Wait
+  // our turn at the front of the queue instead of failing with "already
+  // sending" -- that used to drop a queued message on the floor.
+  if (bc.running) { bcQueue.unshift({ text, mediaIds, opts }); return; }
   try {
-    const st = await broadcast(text, { ...opts, origin: "group" });
+    const st = await broadcast(text, { ...opts, mediaIds, origin: "group" });
     if (st.total > 3) await replyInRelay(`⏳ Broadcasting to ${st.total} chats…`, opts);
   } catch (e) {
+    for (const id of mediaIds) discardUpload(id);
     await replyInRelay(`⚠️ Broadcast not sent: ${e.message}`, opts);
     runNextQueued();
   }
 }
 
+// One job at a time, in the order the messages were sent. A photo has to be
+// fetched before it can go out, so without this a line of text typed straight
+// after a photo would overtake it.
+let relayChain = Promise.resolve();
+function inRelayOrder(fn) {
+  const p = relayChain.then(fn);
+  relayChain = p.catch(() => {});
+  return p;
+}
+
+async function dispatchGroup(job) {
+  if (bc.running) { bcQueue.push(job); return "queued"; }
+  await startGroupBroadcast(job);
+  return "sent";
+}
+
+// ---- photos and documents posted in the broadcast group ----------------------
+// What can be forwarded, and what is refused with a reply rather than ignored:
+// sending a video's caption without the video would be worse than nothing.
+const RELAY_MEDIA = { image: "photo", document: "document" };
+const RELAY_UNSUPPORTED = { video: "Videos", ptv: "Video notes", audio: "Voice notes", ptt: "Voice notes", sticker: "Stickers" };
+// Photos sent together arrive one message at a time, each after its own
+// upload. Wait this long after the last one before sending, so an album goes
+// out as one broadcast instead of one per photo.
+const RELAY_ALBUM_MS = Number(process.env.RELAY_ALBUM_MS || 4000);
+let album = null; // { items: [{ id, hdOf, kind, caption, file: Promise<upload> }], opts, timer }
+// The short id inside a serialized message id: true_<chat>_<ID>_<participant>.
+const shortId = (id) => String(id || "").split("_")[2] || "";
+
+function plural(n, word) { return n === 1 ? `the ${word}` : `${n} ${word}s`; }
+function albumNoun(items) {
+  const kinds = new Set(items.map((i) => i.kind));
+  return plural(items.length, kinds.size === 1 ? [...kinds][0] : "file");
+}
+
+function discardUpload(mediaId) {
+  try { fs.unlinkSync(uploadPath(mediaId)); } catch { /* already gone */ }
+}
+
+// Fetch a photo or document from WhatsApp, by message id, through the page --
+// the same way whatsapp-web.js's own downloadMedia does it. Works for both the
+// page listener and the library listener, which only hand over plain fields.
+// Retried: a message sent from the phone can reach this device a moment before
+// its file is ready to fetch.
+async function downloadRelayMedia(ev) {
+  let last = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (state.status !== "ready" || !client || !client.pupPage) throw new Error("WhatsApp is not connected");
+    let out;
+    try {
+      out = await Promise.race([
+        client.pupPage.evaluate(async (msgId, maxBytes, chatId) => {
+          try {
+            const C = window.require("WAWebCollections");
+            let msg = (window.__acmMedia && window.__acmMedia.get(msgId)) || C.Msg.get(msgId);
+            if (!msg) { try { msg = ((await C.Msg.getMessagesById([msgId])) || {}).messages?.[0]; } catch { /* not yet */ } }
+            if (!msg && chatId) {
+              try {
+                const chat = C.Chat.get(chatId);
+                msg = (chat && chat.msgs && chat.msgs.getModelsArray().find((x) => x.id && x.id._serialized === msgId)) || null;
+              } catch { /* not loaded */ }
+            }
+            if (msg && msg.type === "revoked") return { ok: false, fatal: true, error: "it was deleted before it could be sent" };
+            if (!msg) return { ok: false, error: "the message is not on this device yet" };
+            if (msg.size && msg.size > maxBytes) return { ok: false, tooBig: msg.size };
+            if (!msg.mediaData) return { ok: false, error: "WhatsApp has not prepared the file yet" };
+            if (msg.mediaData.mediaStage === "REUPLOADING") return { ok: false, error: "WhatsApp is re-uploading the file" };
+            if (msg.mediaData.mediaStage !== "RESOLVED") {
+              try { await msg.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1 }); } catch { /* checked below */ }
+            }
+            const stage = String(msg.mediaData.mediaStage || "");
+            if (stage.includes("ERROR") || stage === "FETCHING") return { ok: false, error: "the download did not finish (" + stage.toLowerCase() + ")" };
+            const qpl = { addAnnotations() { return this; }, addPoint() { return this; } };
+            const buf = await window.require("WAWebDownloadManager").downloadManager.downloadAndMaybeDecrypt({
+              directPath: msg.directPath, encFilehash: msg.encFilehash, filehash: msg.filehash,
+              mediaKey: msg.mediaKey, mediaKeyTimestamp: msg.mediaKeyTimestamp, type: msg.type,
+              // Current WhatsApp Web refuses to decrypt without it ("Unexpected
+              // mimetype application/octet-stream for media type image").
+              mimetype: msg.mimetype || (msg.mediaData && msg.mediaData.mimetype) || undefined,
+              signal: new AbortController().signal, downloadQpl: qpl,
+            });
+            if (!buf || !buf.byteLength) return { ok: false, error: "WhatsApp returned an empty file" };
+            if (buf.byteLength > maxBytes) return { ok: false, tooBig: buf.byteLength };
+            return { ok: true, data: await window.WWebJS.arrayBufferToBase64Async(buf),
+              mimetype: msg.mimetype || "", filename: msg.filename || "" };
+          } catch (e) {
+            return { ok: false, error: String((e && e.message) || e).slice(0, 120) };
+          }
+        }, String(ev.id || ""), UPLOAD_MAX_BYTES, String(ev.chatId || "")),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("fetching the file took too long")), 60e3)),
+      ]);
+    } catch (e) {
+      out = { ok: false, error: (e && e.message) || String(e) };
+    }
+    if (out && out.ok) return { buffer: Buffer.from(out.data, "base64"), mimetype: out.mimetype, filename: out.filename };
+    if (out && out.tooBig) throw new Error(tooBigText(out.tooBig));
+    last = (out && out.error) || "no answer from WhatsApp";
+    if (out && out.fatal) break;
+    // The page went away under us (WhatsApp reloads itself after first sync):
+    // give it longer to come back before the next try.
+    if (/reading 'Msg'|Execution context|Target closed|Session closed/i.test(last)) await new Promise((r) => setTimeout(r, 5000));
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * attempt));
+  }
+  throw new Error(last);
+}
+
+function tooBigText(bytes) {
+  return `it is ${(bytes / 1048576).toFixed(1)} MB and the limit is ${Math.round(UPLOAD_MAX_BYTES / 1048576)} MB`;
+}
+
+// WhatsApp sends an HD photo as two messages: the ordinary copy, then the HD
+// copy pointing back at it. Only one may go out. If the ordinary copy is still
+// waiting to be sent, the HD copy takes its place; once it has gone, the HD copy
+// is dropped. Returns what it did, or "" if this is not an HD copy at all.
+function handleHdCopy(ev, caption, opts) {
+  const parent = String(ev.hdOf || "");
+  const sid = shortId(ev.id);
+  const items = album ? album.items : [];
+  if (parent) {
+    const i = items.findIndex((x) => shortId(x.id) === parent);
+    if (i >= 0) {
+      const old = items[i];
+      old.file.then((u) => discardUpload(u.mediaId), () => {});
+      items[i] = newItem(ev, old.caption || caption, old.kind, opts);
+      return "hd-upgrade";
+    }
+    // Its ordinary copy was seen and has gone (or is going) already.
+    if ([...relaySeen].some((x) => shortId(x) === parent)) return "hd-copy";
+    return ""; // the ordinary copy never reached us: this one is the photo
+  }
+  // The rarer order: the HD copy came first, and this is its ordinary copy.
+  if (sid && items.some((x) => x.hdOf === sid)) return "hd-copy";
+  return "";
+}
+
+function newItem(ev, caption, kind, opts) {
+  const fetchMedia = opts.fetchMedia || downloadRelayMedia;
+  // Fetching starts now, while the rest of an album is still arriving.
+  const file = (async () => {
+    if (ev.size && ev.size > UPLOAD_MAX_BYTES) throw new Error(tooBigText(ev.size));
+    const got = await fetchMedia(ev);
+    return saveUpload(got.buffer, { name: got.filename || kind, type: got.mimetype || ev.mimetype || "" });
+  })();
+  file.catch(() => {}); // looked at when the album is sent, never left unhandled
+  return { id: String(ev.id || ""), hdOf: String(ev.hdOf || ""), kind, caption, file };
+}
+
+function collectMedia(ev, caption, kind, opts) {
+  const hd = handleHdCopy(ev, caption, opts);
+  if (hd) {
+    if (hd === "hd-upgrade") {
+      clearTimeout(album.timer);
+      album.timer = setTimeout(flushAlbum, RELAY_ALBUM_MS);
+      step("Broadcast group: HD copy of the photo arrived — sending that one instead");
+    }
+    return hd;
+  }
+  if (!album) album = { items: [], opts, timer: null };
+  album.items.push(newItem(ev, caption, kind, opts));
+  clearTimeout(album.timer);
+  album.timer = setTimeout(flushAlbum, RELAY_ALBUM_MS);
+  step(`Broadcast group: ${kind} received — waiting ${Math.round(RELAY_ALBUM_MS / 1000)}s in case more are on the way`);
+  return "collecting";
+}
+
+function flushAlbum() {
+  const a = album;
+  album = null;
+  if (!a) return Promise.resolve("nothing");
+  clearTimeout(a.timer);
+  return inRelayOrder(() => sendAlbum(a));
+}
+
+// Dropped without sending, e.g. when a broadcast is stopped by hand.
+function cancelAlbum() {
+  const a = album;
+  album = null;
+  if (!a) return 0;
+  clearTimeout(a.timer);
+  for (const i of a.items) i.file.then((u) => discardUpload(u.mediaId), () => {});
+  return 1;
+}
+
+async function sendAlbum(a) {
+  const got = await Promise.allSettled(a.items.map((i) => i.file));
+  const failed = got.filter((r) => r.status === "rejected");
+  const noun = albumNoun(a.items);
+  if (failed.length) {
+    // All or nothing: half an album would leave every chat with the wrong set.
+    for (const r of got) if (r.status === "fulfilled") discardUpload(r.value.mediaId);
+    const why = String((failed[0].reason && failed[0].reason.message) || failed[0].reason || "unknown error");
+    const which = failed.length === a.items.length ? noun : `${failed.length} of ${noun}`;
+    step(`Broadcast group: could not fetch ${which} — ${why}`, "error");
+    await replyInRelay(`⚠️ Broadcast not sent: could not get ${which} from WhatsApp — ${why}. ` +
+      `Nothing was sent; post ${a.items.length === 1 ? "it" : "them"} again.`, a.opts);
+    return "failed";
+  }
+  const ids = got.map((r) => r.value.mediaId);
+  // Each photo can carry its own caption; they ride together on the first.
+  const text = [...new Set(a.items.map((i) => i.caption).filter(Boolean))].join("\n\n");
+  step(`Broadcast group: sending ${noun}`);
+  // More than one broadcast can carry goes out as several, in order.
+  let status = "sent";
+  for (let k = 0; k < ids.length; k += ATTACH_MAX) {
+    const s = await dispatchGroup({ text: k === 0 ? text : "", mediaIds: ids.slice(k, k + ATTACH_MAX), opts: a.opts });
+    if (k === 0) status = s;
+  }
+  return status;
+}
+
 // Decide whether an incoming event is a broadcast command. Exported for tests.
+// Returns what it did: "sent" or "queued" for text, "collecting" for a photo or
+// document (it goes out once the rest of an album has had time to arrive), or
+// the reason it was left alone.
 async function maybeRelay(ev, opts = {}) {
   const cfg = loadRelay();
   if (!cfg.enabled || String(ev.chatId || "") !== cfg.sourceId) return "not-relay";
   if (ev.kind === "edit") return "edit";
   if (!ev.fromMe) return "not-owner";
   if (ev.id && appSent.has(ev.id)) return "own-reply";
+  const type = String(ev.type || "");
+  const kind = RELAY_MEDIA[type];
+  const unsupported = RELAY_UNSUPPORTED[type];
   const body = String(ev.body || "").trim();
-  if (!body) return "empty";
-  if (RELAY_REPLY.test(body)) return "own-reply";
+  if (!body && !kind && !unsupported) return "empty";
+  if (body && RELAY_REPLY.test(body)) return "own-reply";
   if (ev.id) { if (relaySeen.has(ev.id)) return "duplicate"; relaySeen.add(ev.id); }
   const age = Date.now() / 1000 - Number(ev.timestamp || 0);
   if (ev.timestamp && age > RELAY_MAX_AGE_S) {
     step("Broadcast group: skipped a message older than 10 minutes (delivered late after a reconnect)", "warn");
     return "stale";
   }
+  if (unsupported) {
+    step(`Broadcast group: ${unsupported.toLowerCase()} cannot be broadcast — told the owner`, "warn");
+    await replyInRelay(`⚠️ Broadcast not sent: ${unsupported} can't be broadcast from this group — only text, photos and documents.`, opts);
+    return "unsupported";
+  }
+  if (kind) return collectMedia(ev, body, kind, opts);
   step(`Broadcast group: new message from ${cfg.sourceName || "the broadcast group"} — broadcasting`);
-  if (bc.running) { bcQueue.push({ text: body, opts }); return "queued"; }
-  await startGroupBroadcast(body, opts);
-  return "sent";
+  // Photos posted just before this go first, in the order they were sent.
+  if (album) flushAlbum();
+  return inRelayOrder(() => dispatchGroup({ text: body, mediaIds: [], opts }));
 }
 
 const bc = { running: false, results: [] };
@@ -2309,7 +2563,8 @@ const bc = { running: false, results: [] };
 function stopBroadcast() {
   if (!bc.running) return { ok: false, reason: "Nothing is sending" };
   bc.stopping = true;
-  const dropped = bcQueue.length;
+  // Photos still arriving in the broadcast group are dropped too.
+  const dropped = bcQueue.length + cancelAlbum();
   bcQueue.length = 0;
   step("Broadcast: stopping — the chat being sent to now will finish, the rest will not be sent", "warn");
   return { ok: true, remaining: bc.results.filter((r) => r.state === "waiting").length, droppedQueued: dropped };

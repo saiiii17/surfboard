@@ -23,6 +23,8 @@ process.env.RELAY_FILE = path.join(tmp, "relay.json");
 process.env.LISTS_FILE = path.join(tmp, "lists.json");
 process.env.UPLOAD_DIR = path.join(tmp, "uploads");
 process.env.LAST_BROADCAST_FILE = path.join(tmp, "last-broadcast.json");
+// Photos sent together are gathered for this long; kept short so tests are quick.
+process.env.RELAY_ALBUM_MS = "80";
 const live = require("./live");
 const waitDone = async () => { for (let i = 0; i < 200 && live.broadcastStatus().running; i++) await new Promise((r) => setTimeout(r, 10)); };
 
@@ -120,6 +122,232 @@ const waitDone = async () => { for (let i = 0; i < 200 && live.broadcastStatus()
     for (let i = 0; i < 100 && live.broadcastStatus().text !== "second"; i++) await new Promise((r) => setTimeout(r, 10));
     await waitDone();
     assert.strictEqual(live.broadcastStatus().text, "second", "the queued message went out after the first");
+  });
+
+  console.log("\nphotos and documents posted in the broadcast group");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fetched = [];
+  // Stands in for WhatsApp: hands back a small JPEG, optionally slowly or failing.
+  const fakeFetch = ({ delay = 0, fail = () => false } = {}) => async (e) => {
+    fetched.push(e.id);
+    await sleep(delay);
+    if (fail(e)) throw new Error("the download did not finish (error_too_old)");
+    return { buffer: Buffer.from(String(e.id)), mimetype: "image/jpeg", filename: "" };
+  };
+  const photo = (over = {}) => ev({ type: "image", body: "", mimetype: "image/jpeg", ...over });
+  const withFetch = (o) => ({ ...dry, fetchMedia: fakeFetch(o) });
+  const uploads = () => { try { return fs.readdirSync(process.env.UPLOAD_DIR); } catch { return []; } };
+  // Every broadcast that starts from here on, in order, until `count` have
+  // started and finished or the time runs out.
+  async function watch(count, ms = 3000) {
+    const seen = [];
+    let last = live.broadcastStatus().id;
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const st = live.broadcastStatus();
+      if (st.id !== last) { last = st.id; seen.push({ text: st.text, mediaIds: st.mediaIds || [], origin: st.origin }); }
+      if (seen.length >= count && !st.running) break;
+      await sleep(2);
+    }
+    return seen;
+  }
+  live.saveTags([{ id: "a@g.us", name: "A" }, { id: SRC, name: "📣 Broadcast" }, { id: "b@g.us", name: "B" }]);
+
+  await test("a photo with a caption goes out as the photo, captioned", async () => {
+    const w = watch(1);
+    assert.strictEqual(await live.maybeRelay(photo({ body: "C5 chart for today" }), withFetch()), "collecting");
+    const [b] = await w;
+    assert.ok(b, "nothing was broadcast");
+    assert.strictEqual(b.origin, "group");
+    assert.strictEqual(b.text, "C5 chart for today");
+    assert.strictEqual(b.mediaIds.length, 1);
+    assert.ok(b.mediaIds[0].endsWith(".jpg"), `stored as ${b.mediaIds[0]}`);
+    assert.deepStrictEqual(live.broadcastStatus().results.map((r) => r.name), ["A", "B"], "never back into the group itself");
+  });
+
+  await test("a photo on its own, with no caption, is broadcast — it used to be ignored", async () => {
+    const w = watch(1);
+    assert.strictEqual(await live.maybeRelay(photo(), withFetch()), "collecting");
+    const [b] = await w;
+    assert.ok(b, "nothing was broadcast");
+    assert.strictEqual(b.text, "");
+    assert.strictEqual(b.mediaIds.length, 1);
+  });
+
+  await test("a document is broadcast as a document", async () => {
+    const pdf = async () => ({ buffer: Buffer.from("%PDF-1.4"), mimetype: "application/pdf", filename: "Positions 8 Dec.pdf" });
+    const w = watch(1);
+    assert.strictEqual(await live.maybeRelay(ev({ type: "document", body: "", mimetype: "application/pdf" }),
+      { ...dry, fetchMedia: pdf }), "collecting");
+    const [b] = await w;
+    assert.ok(b && b.mediaIds[0].endsWith(".pdf"), "the file keeps its type");
+  });
+
+  await test("photos sent together go out as one broadcast, in the order they were sent", async () => {
+    const w = watch(1);
+    const evs = [photo({ body: "Morning" }), photo(), photo({ body: "BHP fixture" })];
+    // The first is slowest to fetch: the order must still be the order sent.
+    const slow = { delay: 0 };
+    for (const [i, e] of evs.entries()) {
+      slow.delay = 60 - i * 25;
+      assert.strictEqual(await live.maybeRelay(e, withFetch({ ...slow })), "collecting");
+      await sleep(20); // they arrive a moment apart, as they do from a phone
+    }
+    const seen = await w;
+    assert.strictEqual(seen.length, 1, `expected one broadcast, got ${seen.length}`);
+    assert.strictEqual(seen[0].mediaIds.length, 3);
+    assert.strictEqual(seen[0].text, "Morning\n\nBHP fixture", "every caption kept, on the first photo");
+    // Each fake photo's bytes are its message id, so the files show the order.
+    const order = seen[0].mediaIds.map((id) => fs.readFileSync(path.join(process.env.UPLOAD_DIR, id), "utf8"));
+    assert.deepStrictEqual(order, evs.map((e) => e.id), "the photos were reordered");
+  });
+
+  await test("text typed straight after a photo does not overtake it", async () => {
+    const w = watch(2);
+    assert.strictEqual(await live.maybeRelay(photo({ body: "chart" }), withFetch({ delay: 120 })), "collecting");
+    await live.maybeRelay(ev({ body: "see the chart above" }), dry);
+    const seen = await w;
+    assert.deepStrictEqual(seen.map((b) => [b.text, b.mediaIds.length]),
+      [["chart", 1], ["see the chart above", 0]]);
+  });
+
+  await test("more photos than one broadcast can carry go out as several, in order", async () => {
+    const w = watch(2, 5000);
+    for (let i = 0; i < 12; i++) {
+      assert.strictEqual(await live.maybeRelay(photo({ body: i === 0 ? "the lot" : "" }), withFetch()), "collecting");
+    }
+    const seen = await w;
+    assert.deepStrictEqual(seen.map((b) => [b.text, b.mediaIds.length]), [["the lot", 10], ["", 2]]);
+  });
+
+  await test("if one photo cannot be fetched, none of them are sent", async () => {
+    const before = uploads().length;
+    const w = watch(1, 600);
+    const bad = photo();
+    await live.maybeRelay(photo({ body: "pair" }), withFetch());
+    await live.maybeRelay(bad, withFetch({ fail: (e) => e.id === bad.id }));
+    assert.deepStrictEqual(await w, [], "half an album went out");
+    assert.strictEqual(uploads().length, before, "the photo that did arrive is not left on disk");
+  });
+
+  await test("a photo over the size limit is refused without fetching it", async () => {
+    fetched.length = 0;
+    const w = watch(1, 500);
+    const big = photo({ size: 40 * 1024 * 1024 });
+    assert.strictEqual(await live.maybeRelay(big, withFetch()), "collecting");
+    assert.deepStrictEqual(await w, []);
+    assert.ok(!fetched.includes(big.id), "a 40 MB file should not be downloaded just to be refused");
+  });
+
+  await test("with WhatsApp not connected the photo is not sent, and nothing breaks", async () => {
+    const w = watch(1, 500);
+    assert.strictEqual(await live.maybeRelay(photo({ body: "no fetcher" }), dry), "collecting");
+    assert.deepStrictEqual(await w, []);
+  });
+
+  await test("a video is refused out loud, not sent as its caption alone", async () => {
+    const w = watch(1, 400);
+    assert.strictEqual(await live.maybeRelay(ev({ type: "video", body: "watch this" }), dry), "unsupported");
+    assert.strictEqual(await live.maybeRelay(ev({ type: "sticker", body: "" }), dry), "unsupported");
+    assert.strictEqual(await live.maybeRelay(ev({ type: "ptt", body: "" }), dry), "unsupported");
+    assert.deepStrictEqual(await w, []);
+  });
+
+  await test("the same guards hold for photos: other people, edits, duplicates, late arrivals", async () => {
+    const w = watch(1, 400);
+    assert.strictEqual(await live.maybeRelay(photo({ fromMe: false }), withFetch()), "not-owner");
+    assert.strictEqual(await live.maybeRelay(photo({ kind: "edit", body: "new caption" }), withFetch()), "edit");
+    assert.strictEqual(await live.maybeRelay(photo({ timestamp: now() - 3600 }), withFetch()), "stale");
+    assert.strictEqual(await live.maybeRelay(photo({ chatId: "a@g.us" }), withFetch()), "not-relay");
+    assert.deepStrictEqual(await w, []);
+    const p = photo();
+    assert.strictEqual(await live.maybeRelay(p, withFetch()), "collecting");
+    assert.strictEqual(await live.maybeRelay(p, withFetch()), "duplicate");
+    const seen = await watch(1);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].mediaIds.length, 1, "seen twice, sent once");
+  });
+
+  // An HD photo arrives as two messages: the ordinary copy, then the HD copy
+  // pointing back at it (WhatsApp's HD_IMAGE_DUAL_UPLOAD). Seen on a real phone.
+  const sid = (e) => e.id.split("_")[2];
+  const realId = () => `true_${SRC}_3A${Math.random().toString(16).slice(2, 18).toUpperCase()}_217845153677395@lid`;
+
+  await test("an HD photo goes out once, as the HD copy", async () => {
+    const w = watch(2, 800);
+    const plain = photo({ id: realId(), body: "HD chart" });
+    const hd = photo({ id: realId(), hdOf: sid(plain) });
+    assert.strictEqual(await live.maybeRelay(plain, withFetch()), "collecting");
+    await sleep(20);
+    assert.strictEqual(await live.maybeRelay(hd, withFetch()), "hd-upgrade");
+    const seen = await w;
+    assert.strictEqual(seen.length, 1, `sent ${seen.length} times`);
+    assert.strictEqual(seen[0].mediaIds.length, 1, "the photo went out twice in one broadcast");
+    assert.strictEqual(seen[0].text, "HD chart", "the caption on the ordinary copy is kept");
+    assert.strictEqual(fs.readFileSync(path.join(process.env.UPLOAD_DIR, seen[0].mediaIds[0]), "utf8"), hd.id,
+      "the HD copy is the one sent");
+  });
+
+  await test("an HD copy arriving after its photo has gone is not sent again", async () => {
+    const plain = photo({ id: realId() });
+    await live.maybeRelay(plain, withFetch());
+    await watch(1);
+    const w = watch(1, 400);
+    assert.strictEqual(await live.maybeRelay(photo({ id: realId(), hdOf: sid(plain) }), withFetch()), "hd-copy");
+    assert.deepStrictEqual(await w, []);
+  });
+
+  await test("if the HD copy comes first, the ordinary copy is not sent as well", async () => {
+    const plain = photo({ id: realId() });
+    const hd = photo({ id: realId(), hdOf: sid(plain) });
+    const w = watch(2, 800);
+    assert.strictEqual(await live.maybeRelay(hd, withFetch()), "collecting");
+    assert.strictEqual(await live.maybeRelay(plain, withFetch()), "hd-copy");
+    const seen = await w;
+    assert.deepStrictEqual(seen.map((b) => b.mediaIds.length), [1]);
+  });
+
+  await test("an HD copy whose ordinary copy never arrived is still sent", async () => {
+    const w = watch(1);
+    assert.strictEqual(await live.maybeRelay(photo({ id: realId(), hdOf: "3ANEVERSEEN000000000" }), withFetch()), "collecting");
+    assert.strictEqual((await w).length, 1);
+  });
+
+  await test("photos in an album are not mistaken for HD copies of each other", async () => {
+    const w = watch(1);
+    for (let i = 0; i < 3; i++) await live.maybeRelay(photo({ id: realId() }), withFetch());
+    const seen = await w;
+    assert.strictEqual(seen[0].mediaIds.length, 3);
+  });
+
+  await test("the file type is passed when fetching — current WhatsApp refuses to decrypt without it", () => {
+    const src = fs.readFileSync(path.join(__dirname, "live.js"), "utf8");
+    const fn = src.slice(src.indexOf("async function downloadRelayMedia"), src.indexOf("function tooBigText"));
+    assert.match(fn, /downloadAndMaybeDecrypt\(\{[\s\S]*?mimetype: msg\.mimetype/);
+  });
+
+  await test("other kinds of message with no text are still ignored quietly", async () =>
+    assert.strictEqual(await live.maybeRelay(ev({ type: "location", body: "" }), dry), "empty"));
+
+  await test("stopping a broadcast also drops photos still waiting to go", async () => {
+    const w = watch(2, 800);
+    await live.maybeRelay(ev({ body: "long one" }), dry);
+    await live.maybeRelay(photo({ body: "not this" }), withFetch());
+    assert.strictEqual(live.stopBroadcast().ok, true);
+    const seen = await w;
+    assert.deepStrictEqual(seen.map((b) => b.text), ["long one"], "the photo went out after Stop");
+  });
+
+  await test("the stopped-broadcast reply is never taken for a new message", async () =>
+    assert.strictEqual(await live.maybeRelay(ev({ body: "⏹ Broadcast stopped after 1 of 2 chats — 1 not sent" }), dry), "own-reply"));
+
+  await test("the page listener reads a photo's caption, never its thumbnail", () => {
+    // WhatsApp keeps a base64 thumbnail in a photo's body. Reading that as the
+    // text would broadcast a wall of gibberish.
+    const src = fs.readFileSync(path.join(__dirname, "live.js"), "utf8");
+    const fn = src.slice(src.indexOf("async function installPageListener"), src.indexOf("C.Msg.on(\"add\""));
+    assert.match(fn, /body: isMedia \? \(m\.caption \|\| ""\)/);
+    assert.match(fn, /type: m\.type/, "the type is passed on, or a photo cannot be told from text");
   });
 
   console.log("\nsaved lists");
